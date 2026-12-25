@@ -40,6 +40,85 @@ function Wait-Snapshot([string]$Expected) {
     }
     throw "Expected $Expected, got $snapshot"
 }
+# Requires a clean, empty configuration from the preceding installer tests.
+function Test-FamilyRules {
+    $serviceName = 'WinDSCPFamilyProbe'
+    $dir = Join-Path $program 'FamilyTest'
+    $serviceFile = Join-Path $dir 'WinDSCPFamilyProbe.exe'
+    $branchName = 'WinDSCPBranch.exe'
+    $leafName = 'WinDSCPLeaf.exe'
+    $branchFile = Join-Path $dir $branchName
+    $leafFile = Join-Path $dir $leafName
+    if ((Test-Path -LiteralPath $dir) -or (Get-Service -Name $serviceName -ErrorAction SilentlyContinue)) {
+        throw 'Unexpected pre-existing family probe'
+    }
+    $null = New-Item -ItemType Directory -Path $dir
+    $registered = $false
+    try {
+        $examples = Join-Path $root 'target\debug\examples'
+        Copy-Item -LiteralPath (Join-Path $examples 'family_probe.exe') -Destination $serviceFile
+        Copy-Item -LiteralPath $serviceFile -Destination $branchFile
+        Copy-Item -LiteralPath (Join-Path $examples 'udp_probe.exe') -Destination $leafFile
+        $result = Invoke-CimMethod -ClassName Win32_Service -MethodName Create -Arguments @{
+            Name=$serviceName; DisplayName=$serviceName; PathName=('"'+$serviceFile+'"')
+            ServiceType=[byte]16; StartMode='Manual'; StartName='NT AUTHORITY\LocalService'
+        }
+        if ($result.ReturnValue -ne 0) { throw "Probe service creation failed $($result.ReturnValue)" }
+        $registered = $true
+        Start-Service -Name $serviceName
+        $parent = (Get-CimInstance Win32_Service -Filter "Name='$serviceName'").ProcessId
+        for ($i=0; $i -lt 50; $i++) {
+            $branch = (Get-CimInstance Win32_Process -Filter "Name='$branchName' AND ParentProcessId=$parent").ProcessId
+            if ($branch) {
+                $leaf = (Get-CimInstance Win32_Process -Filter "Name='$leafName' AND ParentProcessId=$branch").ProcessId
+                if ($leaf) { break }
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        if (!$parent -or !$branch -or !$leaf) { throw 'Missing probe process tree' }
+        Invoke-Client set service $serviceName 2
+        Wait-Snapshot "(?s)^running \w+ rules=1 tracked=1\b.*MATCHED pid=$parent dscp=2 Service $serviceName"
+        Invoke-Client set service $serviceName 2 --include-children
+        Wait-Snapshot "MATCHED pid=$branch dscp=2 Service $serviceName inherited_from=$parent\b"
+        Wait-Snapshot "MATCHED pid=$leaf dscp=2 Service $serviceName inherited_from=$parent\b"
+        if (!(@(Invoke-Client list) -match "^2\tService\t$serviceName\t.*\ttrue$")) { throw 'Missing inheritance flag' }
+        # The leaf is the only sender. A fresh driver handle starts at zero.
+        & sc.exe control $serviceName 181
+        if ($LASTEXITCODE) { throw 'Could not signal the family probe' }
+        Wait-Snapshot '(?m)^WinDivert tcp=0 udp=[1-9]\d* changed=[1-9]\d* .*lookup_errors=0 send_errors=0'
+        Invoke-Client set exe $branchName 4
+        Wait-Snapshot "MATCHED pid=$branch dscp=4 Exe WinDSCPBranch\.exe\r?\n"
+        Wait-Snapshot "MATCHED pid=$leaf dscp=2 Service $serviceName inherited_from=$parent\b"
+        Invoke-Client set exe $branchName 4 --include-children
+        Wait-Snapshot "MATCHED pid=$leaf dscp=4 Exe WinDSCPBranch\.exe inherited_from=$branch\b"
+        Invoke-Client set exe $branchName 8
+        Wait-Snapshot "MATCHED pid=$leaf dscp=8 Exe WinDSCPBranch\.exe inherited_from=$branch\b"
+        Invoke-Client set exe $leafFile 0
+        Wait-Snapshot "MATCHED pid=$leaf dscp=0 Exe $([regex]::Escape($leafFile))\r?\n"
+        Invoke-Client remove exe $leafFile
+        Wait-Snapshot "MATCHED pid=$leaf dscp=8 Exe WinDSCPBranch\.exe inherited_from=$branch\b"
+        Invoke-Client set exe $branchName 4 --include-children=false
+        Wait-Snapshot "MATCHED pid=$leaf dscp=2 Service $serviceName inherited_from=$parent\b"
+        Invoke-Client remove exe $branchName
+        Restart-Service -Name WinDSCP
+        Wait-Snapshot "MATCHED pid=$leaf dscp=2 Service $serviceName inherited_from=$parent\b"
+        Invoke-Client set service $serviceName 2 --include-children=false
+        Wait-Snapshot '^running \w+ rules=1 tracked=1\b'
+        Invoke-Client remove service $serviceName
+        Wait-Snapshot '^running \w+ rules=0 tracked=0\b'
+        Write-Output 'PASS - service inheritance, grandchild UDP, direct overrides, nearest recursive rule, reload and restart'
+    } finally {
+        if ($registered) {
+            Stop-Service -Name $serviceName -ErrorAction SilentlyContinue
+            & sc.exe delete $serviceName
+            if ($LASTEXITCODE) { throw 'Probe service cleanup failed' }
+        }
+        foreach ($file in $serviceFile,$branchFile,$leafFile) {
+            if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
+        }
+        [IO.Directory]::Delete($dir)
+    }
+}
 if ((Get-Service -Name WinDSCP -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $program) -or (Test-Path -LiteralPath $data) -or (Test-SystemPath)) {
     throw 'This smoke test requires a clean machine without a previous installation.'
 }
@@ -95,7 +174,7 @@ try {
     Restart-Service -Name WinDSCP -ErrorAction Stop
     Wait-Snapshot '^running \w+ rules=0 tracked=0'
     Write-Output 'PASS: external sample and preservation of an empty global configuration across restart'
-    & cargo build --locked --example udp_probe --manifest-path (Join-Path $root 'Cargo.toml')
+    & cargo build --locked --example udp_probe --example family_probe --manifest-path (Join-Path $root 'Cargo.toml')
     if ($LASTEXITCODE) { throw 'Could not build UDP test program' }
     Copy-Item -LiteralPath (Join-Path $root 'target\debug\examples\udp_probe.exe') -Destination $probe
     $psi = New-Object Diagnostics.ProcessStartInfo
@@ -137,6 +216,7 @@ try {
     Wait-Snapshot '^running \w+ rules=0 tracked=0'
     if ($process.HasExited) {throw 'Target exited unexpectedly'}
     Write-Output 'PASS: filename, full path, hot edit, fallback, service restart, removal with target still running'
+    Test-FamilyRules
 } finally {
     if ($process) {
         $process.StandardInput.Close()

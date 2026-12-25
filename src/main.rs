@@ -2,6 +2,7 @@ mod config;
 mod divert;
 mod elevate;
 mod engine;
+mod family;
 mod mark;
 mod owners;
 mod packet;
@@ -44,6 +45,9 @@ enum Cmd {
         dscp: u8,
         #[arg(long)]
         name: Option<String>,
+        /// Apply to descendants. Omit to keep the current setting (default false).
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        include_children: Option<bool>,
     },
     /// Remove one rule by exact kind and target
     Remove { kind: Kind, target: String },
@@ -86,11 +90,13 @@ fn main() -> Result<()> {
                 target,
                 dscp,
                 name,
+                include_children,
             } => Config::parse(&store::read(&dir.join(CONFIG))?)?.set(
                 *kind,
                 target.clone(),
                 *dscp,
                 name.clone(),
+                *include_children,
             )?,
             Cmd::Remove { kind, target } => {
                 Config::parse(&store::read(&dir.join(CONFIG))?)?.remove(*kind, target)?
@@ -114,9 +120,12 @@ fn main() -> Result<()> {
         }
         Cmd::List => {
             let c = Config::parse(&store::read(&store::installed()?.join(CONFIG))?)?;
-            println!("DSCP\tKind\tTarget\tName");
+            println!("DSCP\tKind\tTarget\tName\tIncludeChildren");
             for r in c.rules {
-                println!("{}\t{:?}\t{}\t{}", r.dscp, r.kind, r.target, r.name);
+                println!(
+                    "{}\t{:?}\t{}\t{}\t{}",
+                    r.dscp, r.kind, r.target, r.name, r.include_children
+                );
             }
         }
         Cmd::Status => {
@@ -151,7 +160,8 @@ fn main() -> Result<()> {
             target,
             dscp,
             name,
-        } => store::update(None, |c| c.set(kind, target, dscp, name))?,
+            include_children,
+        } => store::update(None, |c| c.set(kind, target, dscp, name, include_children))?,
         Cmd::Remove { kind, target } => store::update(None, |c| c.remove(kind, &target))?,
         Cmd::Apply { file } => {
             store::update(Some(Config::parse(&store::read(&file)?)?), |_| Ok(()))?
@@ -159,4 +169,45 @@ fn main() -> Result<()> {
         Cmd::ImportSample => store::update(Some(sample_config()?), |_| Ok(()))?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_flag_has_three_states() {
+        for (options, expected) in [
+            (&[][..], None),
+            (&["--include-children"], Some(true)),
+            (&["--include-children=true"], Some(true)),
+            (&["--include-children=false"], Some(false)),
+            (&["--include-children", "false"], Some(false)),
+        ] {
+            let args = Args::try_parse_from(
+                ["windscp", "set", "exe", "test.exe", "2"]
+                    .into_iter()
+                    .chain(options.iter().copied()),
+            )
+            .unwrap();
+            let Cmd::Set {
+                include_children, ..
+            } = args.command
+            else {
+                panic!()
+            };
+            assert_eq!(include_children, expected);
+        }
+        assert!(
+            Args::try_parse_from([
+                "windscp",
+                "set",
+                "exe",
+                "test.exe",
+                "2",
+                "--include-children=invalid"
+            ])
+            .is_err()
+        );
+    }
 }

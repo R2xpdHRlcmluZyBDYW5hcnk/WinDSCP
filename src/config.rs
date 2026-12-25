@@ -25,6 +25,8 @@ pub struct Rule {
     pub kind: Kind,
     pub target: String,
     pub dscp: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_children: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -33,7 +35,7 @@ pub struct Config {
     pub version: u8,
     pub rules: Vec<Rule>,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Identity {
     pub path: String,
     pub services: Vec<String>,
@@ -50,7 +52,18 @@ pub fn leaf(s: &str) -> &str {
 
 impl Rule {
     pub fn same(&self, kind: Kind, target: &str) -> bool {
-        self.kind == kind && key(&self.target) == key(target)
+        if self.kind != kind {
+            return false;
+        }
+        // Avoid allocating normalized strings on each visit to a common ancestor.
+        if self.target.is_ascii()
+            && target.is_ascii()
+            && !self.target.contains('/')
+            && !target.contains('/')
+        {
+            return self.target.eq_ignore_ascii_case(target);
+        }
+        key(&self.target) == key(target)
     }
     fn validate(&self) -> Result<()> {
         let t = self.target.as_str();
@@ -138,9 +151,13 @@ impl Config {
         target: String,
         dscp: u8,
         name: Option<String>,
+        include_children: Option<bool>,
     ) -> Result<()> {
         if let Some(r) = self.rules.iter_mut().find(|r| r.same(kind, &target)) {
             r.dscp = dscp;
+            if let Some(include) = include_children {
+                r.include_children = include;
+            }
             if let Some(n) = name {
                 r.name = n;
             }
@@ -150,6 +167,7 @@ impl Config {
                 target,
                 dscp,
                 name: name.unwrap_or_default(),
+                include_children: include_children.unwrap_or(false),
             });
         }
         self.validate()
@@ -260,7 +278,7 @@ mod tests {
             let mut c = Config::empty();
             for (i, (k, t)) in candidates.iter().enumerate() {
                 if subset & (1 << i) != 0 {
-                    c.set(*k, t.to_string(), i as u8, None).unwrap();
+                    c.set(*k, t.to_string(), i as u8, None, None).unwrap();
                 }
             }
             let expected = (0..5).rev().find(|i| subset & (1 << i) != 0);
@@ -275,7 +293,7 @@ mod tests {
         for n in 0..=255 {
             assert_eq!(
                 Config::empty()
-                    .set(Kind::Exe, "x.exe".into(), n, None)
+                    .set(Kind::Exe, "x.exe".into(), n, None, None)
                     .is_ok(),
                 n <= 63
             );
@@ -289,10 +307,15 @@ mod tests {
             "foo",
             "",
         ] {
-            assert!(Config::empty().set(Kind::Exe, bad.into(), 2, None).is_err());
+            assert!(
+                Config::empty()
+                    .set(Kind::Exe, bad.into(), 2, None, None)
+                    .is_err()
+            );
         }
         let mut c = Config::empty();
-        c.set(Kind::Service, "TestSvc".into(), 2, None).unwrap();
+        c.set(Kind::Service, "TestSvc".into(), 2, None, None)
+            .unwrap();
         let mut i = Identity {
             path: r"C:\Windows\System32\svchost.exe".into(),
             ..Default::default()
@@ -306,10 +329,35 @@ mod tests {
         assert!(c.rules.is_empty());
     }
     #[test]
+    fn inheritance_defaults_and_updates() {
+        let mut c = Config::parse(&fixture("default.toml")).unwrap();
+        assert!(c.rules.iter().all(|rule| !rule.include_children));
+        assert!(!toml::to_string(&c).unwrap().contains("include_children"));
+        c.set(Kind::Exe, "example.exe".into(), 2, None, Some(true))
+            .unwrap();
+        c.set(Kind::Exe, "EXAMPLE.exe".into(), 4, None, None)
+            .unwrap();
+        let saved = toml::to_string_pretty(&c).unwrap();
+        assert!(saved.contains("include_children = true"));
+        assert_eq!(Config::parse(&saved).unwrap(), c);
+        assert!(Config::parse(&saved.replace("= true", "= 1")).is_err());
+        assert!(
+            !Config::parse(&saved.replace("= true", "= false"))
+                .unwrap()
+                .rules
+                .last()
+                .unwrap()
+                .include_children
+        );
+        c.set(Kind::Exe, "example.exe".into(), 4, None, Some(false))
+            .unwrap();
+        assert!(!c.rules.last().unwrap().include_children);
+    }
+    #[test]
     fn duplicate_and_updates() {
         let mut c = Config::empty();
-        c.set(Kind::Exe, "UP.EXE".into(), 2, None).unwrap();
-        c.set(Kind::Exe, "up.exe".into(), 4, None).unwrap();
+        c.set(Kind::Exe, "UP.EXE".into(), 2, None, None).unwrap();
+        c.set(Kind::Exe, "up.exe".into(), 4, None, None).unwrap();
         assert_eq!(c.rules.len(), 1);
         assert_eq!(c.rules[0].dscp, 4);
         c.rules.push(c.rules[0].clone());

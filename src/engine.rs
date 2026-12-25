@@ -1,6 +1,7 @@
 use crate::{
     config::{Config, Kind, key, leaf},
     divert::{Routes, Target, Worker},
+    family::{Family, Match},
     store::{self, CONFIG, STATUS},
     win::{self, Process},
 };
@@ -41,6 +42,7 @@ pub fn state() -> String {
 #[derive(Default)]
 struct Engine {
     worker: Option<Worker>,
+    family: Arc<Family>,
     tracked: usize,
     failure: Option<(Instant, String)>,
 }
@@ -49,6 +51,7 @@ impl Engine {
         self.tracked = 0;
         if c.rules.is_empty() {
             self.worker = None;
+            self.family = Arc::default();
             self.failure = None;
             return Ok(Vec::new());
         }
@@ -67,7 +70,8 @@ impl Engine {
             .rules
             .iter()
             .any(|r| matches!(r.kind, Kind::Appid | Kind::Package));
-        let need_services = c.rules.iter().any(|r| r.kind == Kind::Service);
+        let recursive = c.rules.iter().any(|r| r.include_children);
+        let need_services = recursive || c.rules.iter().any(|r| r.kind == Kind::Service);
         let names: HashSet<_> = c
             .rules
             .iter()
@@ -79,15 +83,17 @@ impl Engine {
         } else {
             Default::default()
         };
-        for (pid, exe) in win::processes()? {
+        let mut next = Family::default();
+        let rows = win::processes()?;
+        for &(pid, _, ref exe) in &rows {
             routes.known.insert(pid);
             let matched_service = services.get(&pid).is_some_and(|names| {
                 names
                     .iter()
                     .any(|s| c.rules.iter().any(|r| r.same(Kind::Service, s)))
             });
-            let matched_name = names.contains(&key(&exe));
-            if !need_apps && !matched_name && !matched_service {
+            let matched_name = names.contains(&key(exe));
+            if !recursive && !need_apps && !matched_name && !matched_service {
                 continue;
             }
             let p =
@@ -100,21 +106,46 @@ impl Engine {
                         continue;
                     }
                 };
-            match c.select(&p.id) {
-                Ok(Some(r)) => {
-                    let summary = format!("pid={pid} dscp={} {:?} {}", r.dscp, r.kind, r.target);
+            next.live.insert(pid, Arc::new(p));
+        }
+        if recursive {
+            next.link(&rows, &self.family);
+        }
+        for (&pid, p) in &next.live {
+            let selection = if recursive {
+                next.select(c, p)
+            } else {
+                c.select(&p.id)
+                    .map(|r| r.map(|rule| Match { rule, origin: pid }))
+            };
+            match selection {
+                Ok(Some(Match { rule: r, origin })) => {
+                    let inherited = if origin != pid {
+                        format!(" inherited_from={origin}")
+                    } else {
+                        String::new()
+                    };
                     routes.marked.insert(
                         pid,
                         Target {
-                            process: p,
+                            process: p.clone(),
                             dscp: r.dscp,
                         },
                     );
-                    messages.push(format!("MATCHED {summary}"));
+                    messages.push(format!(
+                        "MATCHED pid={pid} dscp={} {:?} {}{inherited}",
+                        r.dscp, r.kind, r.target
+                    ));
                 }
                 Err(e) => messages.push(format!("SKIP pid={pid} {e:#}")),
                 Ok(None) => (),
             }
+        }
+        if recursive {
+            self.family = Arc::new(next);
+            routes.family = Some(self.family.clone());
+        } else {
+            self.family = Arc::default();
         }
         let tracked = routes.marked.len();
         if let Some(worker) = &mut self.worker {

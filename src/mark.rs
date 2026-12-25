@@ -112,3 +112,36 @@ pub fn select(
         5
     }
 }
+
+// Walk from the packet owner toward the root. Only an opt-in rule can
+// supply a value to a different process. A protected host ends the walk.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out <= 2,
+        out == 1 <==> direct && (!ancestor || recursive),
+        out == 2 <==> !(direct && (!ancestor || recursive)) && !blocked,
+        out == 0 <==> !(direct && (!ancestor || recursive)) && blocked,
+        !ancestor && direct ==> out == 1,
+        ancestor && !recursive ==> out != 1,
+))]
+pub fn inheritance(direct: bool, recursive: bool, ancestor: bool, blocked: bool) -> u8 {
+    if direct && (!ancestor || recursive) {
+        1
+    } else if blocked {
+        0
+    } else {
+        2
+    }
+}
+
+// Times are from the original Windows process handles. Zero exit means alive.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out <==> parent > 4 && parent != child && start > 0 && start < birth
+            && (exit == 0 || birth <= exit),
+        out ==> start < birth,
+        start >= birth || (exit != 0 && exit < birth) ==> !out,
+))]
+pub fn parent_valid(parent: u32, child: u32, start: u64, birth: u64, exit: u64) -> bool {
+    parent > 4 && parent != child && start > 0 && start < birth && (exit == 0 || birth <= exit)
+}

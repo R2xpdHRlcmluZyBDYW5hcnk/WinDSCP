@@ -12,20 +12,24 @@ try {
     rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
     if ($LASTEXITCODE) { throw 'Verus Rust toolchain unavailable' }
 
-    # Negative control. Removing IPv4 ECN preservation must break the postcondition.
     $source = [IO.File]::ReadAllText((Resolve-Path '.\src\mark.rs').Path)
-    $bad = $source.Replace('old_word & 0xff03)', 'old_word & 0xff00)')
-    if ($source -ceq $bad) { throw 'Negative control could not mutate tag()' }
-    $mutant = Join-Path $PSScriptRoot 'target\verus\negative.rs'
-    [IO.File]::WriteAllText($mutant, $bad, [Text.UTF8Encoding]::new($false))
-    $ErrorActionPreference = 'Continue'
-    $negative = & $verus --crate-type lib --edition 2024 $mutant 2>&1 | Out-String
-    $ErrorActionPreference = 'Stop'
-    if (!$LASTEXITCODE -or $negative -notmatch 'postcondition not satisfied') { throw "Invalid negative control. $negative" }
-    Write-Output 'PASS - Verus rejected the ECN mutation'
+    function Test-RejectedMutation([string]$Name, [string]$Before, [string]$After) {
+        $bad = $source.Replace($Before, $After)
+        if ($source -ceq $bad) { throw "Negative control could not mutate $Name" }
+        $mutant = Join-Path $PSScriptRoot 'target\verus\negative.rs'
+        [IO.File]::WriteAllText($mutant, $bad, [Text.UTF8Encoding]::new($false))
+        $ErrorActionPreference = 'Continue'
+        $negative = & $verus --crate-type lib --edition 2024 $mutant 2>&1 | Out-String
+        $ErrorActionPreference = 'Stop'
+        if (!$LASTEXITCODE -or $negative -notmatch 'postcondition not satisfied') { throw "Invalid negative control. $negative" }
+        Write-Output "PASS - Verus rejected the $Name mutation"
+    }
+    Test-RejectedMutation 'ECN' 'old_word & 0xff03)' 'old_word & 0xff00)'
+    Test-RejectedMutation 'inheritance' 'if direct && (!ancestor || recursive) {' 'if direct {'
+    Test-RejectedMutation 'parent lifetime' 'start < birth && (exit == 0 || birth <= exit)' 'start < birth && (exit == 0 || birth >= exit)'
     $result = & $verus --crate-type lib --edition 2024 .\src\mark.rs | Out-String
     Write-Output $result
-    if ($LASTEXITCODE -or $result -notmatch '([0-9]+) verified, 0 errors' -or [int]$Matches[1] -lt 8) {
+    if ($LASTEXITCODE -or $result -notmatch '([0-9]+) verified, 0 errors' -or [int]$Matches[1] -lt 10) {
         throw 'Verus did not verify all expected obligations'
     }
 } finally {

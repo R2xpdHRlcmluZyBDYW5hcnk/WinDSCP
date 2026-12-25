@@ -33,6 +33,19 @@ Rule changes require administrator approval and take effect without a restart. A
 
 WinDSCP reloads `%ProgramData%\WinDSCP\config.toml` automatically. The file survives upgrades and uninstallation. To import a [TOML file](sample.toml), validate it with `windscp check .\rules.toml` first. **`windscp apply .\rules.toml` replaces all rules.**
 
+### Child processes
+
+Every rule type supports `include_children = true` in its `[[rules]]` entry. Inheritance is off by default. Omit the CLI option when editing a rule to keep its current setting.
+
+```powershell
+windscp set exe example.exe 4 --include-children
+windscp set exe example.exe 4 --include-children=false
+```
+
+A process uses its own matching rule first, even for DSCP 0. Otherwise it inherits from the nearest ancestor whose winning rule enables inheritance. A child-only override leaves the original rule in effect for grandchildren.
+
+`windscp status` shows the source PID as `inherited_from`. WinDSCP follows the Windows process tree. A game started by an independent service or a launcher that exits before detection may need its own rule.
+
 ## Check traffic
 
 `windscp status` shows `MATCHED` for processes that match a rule. `changed` shows the total number of packets rewritten across all processes. Use a packet capture to confirm the DSCP value for a specific connection.

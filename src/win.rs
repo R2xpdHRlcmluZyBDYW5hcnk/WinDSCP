@@ -30,7 +30,7 @@ fn wide_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
-pub fn processes() -> Result<Vec<(u32, String)>> {
+pub fn processes() -> Result<Vec<(u32, u32, String)>> {
     let h = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
@@ -42,7 +42,11 @@ pub fn processes() -> Result<Vec<(u32, String)>> {
         loop {
             let pid = entry.th32ProcessID;
             if pid > 4 && pid != std::process::id() {
-                rows.push((pid, wide_string(&entry.szExeFile)));
+                rows.push((
+                    pid,
+                    entry.th32ParentProcessID,
+                    wide_string(&entry.szExeFile),
+                ));
             }
             if Process32NextW(h.as_raw_handle(), &mut entry) == 0 {
                 if GetLastError() != ERROR_NO_MORE_FILES {
@@ -122,10 +126,36 @@ pub fn services() -> Result<HashMap<u32, Vec<String>>> {
 
 pub struct Process {
     pub pid: u32,
+    pub created: u64,
     pub id: Identity,
     _handle: OwnedHandle,
 }
 impl Process {
+    fn times(h: HANDLE) -> Result<(u64, u64)> {
+        let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+        unsafe {
+            check(GetProcessTimes(
+                h,
+                &mut start,
+                &mut end,
+                &mut kernel,
+                &mut user,
+            ))?;
+        }
+        let ticks = |v: FILETIME| (u64::from(v.dwHighDateTime) << 32) | u64::from(v.dwLowDateTime);
+        Ok((ticks(start), ticks(end)))
+    }
+
+    pub fn exit_time(&self) -> Option<u64> {
+        if self.live() {
+            return Some(0);
+        }
+        Self::times(self._handle.as_raw_handle())
+            .ok()
+            .map(|(_, end)| end)
+            .filter(|end| *end != 0)
+    }
+
     pub fn inspect(pid: u32, services: Vec<String>, apps: bool) -> Result<Self> {
         let handle = owned(unsafe {
             OpenProcess(
@@ -158,6 +188,7 @@ impl Process {
         }
         Ok(Self {
             pid,
+            created: Self::times(h)?.0,
             id,
             _handle: handle,
         })

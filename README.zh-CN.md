@@ -33,6 +33,19 @@ windscp status
 
 WinDSCP 会自动重载 `%ProgramData%\WinDSCP\config.toml`，升级和卸载都会保留该文件。导入 [TOML 配置](sample.toml) 前可用 `windscp check .\rules.toml` 检查格式。**`windscp apply .\rules.toml` 会替换全部规则。**
 
+### 子进程
+
+所有规则类型都支持在对应的 `[[rules]]` 下设置 `include_children = true`。默认关闭继承。用 CLI 修改已有规则时，省略该选项会保留原设置。
+
+```powershell
+windscp set exe example.exe 4 --include-children
+windscp set exe example.exe 4 --include-children=false
+```
+
+进程优先使用自己的规则，包括 DSCP 0。没有直接命中时，沿进程树向上查找，继承最近一个已开启继承的祖先进程的生效规则。如果子进程的规则只作用于自身，孙进程仍可继承祖父进程的规则。
+
+`windscp status` 中的 `inherited_from` 表示规则来源进程的 PID。若游戏由独立服务代为启动，或启动器在 WinDSCP 识别前就已退出，可能需要给游戏单独设置规则。
+
 ## 检查流量
 
 `windscp status` 用 `MATCHED` 标出命中规则的进程，`changed` 显示所有进程累计改写的包数。要确认某条连接的实际 DSCP 值，可在网卡上抓包检查。

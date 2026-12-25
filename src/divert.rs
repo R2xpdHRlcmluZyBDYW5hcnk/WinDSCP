@@ -1,6 +1,7 @@
 //! User-mode WinDivert NETWORK worker. No packet contents are logged.
 use crate::{
     config::{Config, Kind},
+    family::Family,
     mark,
     owners::Owners,
     packet, win,
@@ -134,7 +135,7 @@ impl Drop for Driver {
 }
 
 pub struct Target {
-    pub process: Process,
+    pub process: Arc<Process>,
     pub dscp: u8,
 }
 #[derive(Default)]
@@ -142,6 +143,7 @@ pub struct Routes {
     pub marked: HashMap<u32, Target>,
     pub known: HashSet<u32>,
     pub config: Option<Arc<Config>>,
+    pub family: Option<Arc<Family>>,
 }
 
 impl Routes {
@@ -152,13 +154,18 @@ impl Routes {
             .rules
             .iter()
             .any(|r| matches!(r.kind, Kind::Appid | Kind::Package));
-        let services = if config.rules.iter().any(|r| r.kind == Kind::Service) {
-            win::services().ok()?.remove(&pid).unwrap_or_default()
-        } else {
-            Vec::new()
+        let mut services =
+            if self.family.is_some() || config.rules.iter().any(|r| r.kind == Kind::Service) {
+                win::services().ok()?
+            } else {
+                HashMap::new()
+            };
+        let process =
+            Arc::new(Process::inspect(pid, services.remove(&pid).unwrap_or_default(), apps).ok()?);
+        let dscp = match &self.family {
+            Some(family) => family.first_packet(config, &process, services, apps)?,
+            None => config.select(&process.id).ok()??.dscp,
         };
-        let process = Process::inspect(pid, services, apps).ok()?;
-        let dscp = config.select(&process.id).ok()??.dscp;
         Some(Target { process, dscp })
     }
 }
