@@ -18,8 +18,39 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  prepare:
     if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.version.outputs.build }}
+    steps:
+      - id: version
+        name: Check for an existing release before building
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          manifest=$(gh api "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw+json')
+          tag=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/v\1/p' <<< "$manifest")
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF != "refs/tags/$tag" ]]; then
+            echo "Tag must match $tag from Cargo.toml"
+            exit 1
+          fi
+          # Publishing a draft can emit a push for its newly created tag.
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$tag" <<< "$releases"; then
+            echo "Release or draft for $tag already exists. Skipping build." >> "$GITHUB_STEP_SUMMARY"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
     uses: ./.github/workflows/build.yml
 
   release:
