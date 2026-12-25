@@ -1,0 +1,25 @@
+version = 1
+
+[[rules]]
+name = "Windows Update"
+kind = "service"
+target = "wuauserv"
+dscp = 2
+
+[[rules]]
+name = "Delivery Optimization"
+kind = "service"
+target = "DoSvc"
+dscp = 2
+
+[[rules]]
+name = "Update Orchestrator"
+kind = "service"
+target = "UsoSvc"
+dscp = 2
+
+[[rules]]
+name = "Background Intelligent Transfer Service"
+kind = "service"
+target = "BITS"
+dscp = 2

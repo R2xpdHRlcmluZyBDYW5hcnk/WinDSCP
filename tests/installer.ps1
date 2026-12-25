@@ -1,0 +1,136 @@
+#Requires -Version 5.1
+#Requires -RunAsAdministrator
+[CmdletBinding()]
+param([switch]$KeepInstalled)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$version = (Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') | Select-String '^version = "(\d+\.\d+\.\d+)"$').Matches[0].Groups[1].Value
+$setup = @(Get-Item -LiteralPath (Join-Path $root "dist\windscp-$version-x64-Setup.exe"))
+if ($setup.Count -ne 1) { throw 'Expected one x64 installer in dist' }
+$program = Join-Path $env:ProgramFiles 'WinDSCP'
+$cli = Join-Path $program 'windscp.exe'
+$data = Join-Path $env:ProgramData 'WinDSCP'
+$config = Join-Path $data 'config.toml'
+$folder = Join-Path ([IO.Path]::GetTempPath()) ('WinDSCPSmoke-' + [guid]::NewGuid().ToString('N'))
+$probeName = 'WinDSCPTest-' + [guid]::NewGuid().ToString('N') + '.exe'
+$probe = Join-Path $folder $probeName
+function Test-SystemPath {
+    $entries = [Environment]::GetEnvironmentVariable('Path','Machine') -split ';'
+    return @($entries | Where-Object { $_.TrimEnd('\') -eq $program }).Count -eq 1
+}
+function Invoke-Setup([string]$Mode) {
+    $logPath = Join-Path $folder "$Mode.log"
+    $p = Start-Process -FilePath $setup[0].FullName -WindowStyle Hidden -Wait -PassThru -ArgumentList "/$Mode /quiet /norestart /log ""$logPath"""
+    if ($p.ExitCode -ne 0) { throw "Installer failed: $($p.ExitCode). See $logPath" }
+}
+function Invoke-Client {
+    $s = & $cli @args
+    if ($LASTEXITCODE -ne 0) { throw "CLI failure: $args" }
+    return $s
+}
+function Wait-Snapshot([string]$Expected) {
+    for ($i=0; $i -lt 50; $i++) {
+        $statusFile = Join-Path $data 'status.txt'
+        if (Test-Path -LiteralPath $statusFile) {
+            $snapshot = [IO.File]::ReadAllText($statusFile)
+            if ($snapshot -match $Expected) { return }
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    throw "Expected $Expected, got $snapshot"
+}
+if ((Get-Service -Name WinDSCP -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $program) -or (Test-Path -LiteralPath $data) -or (Test-SystemPath)) {
+    throw 'This smoke test requires a clean machine without a previous installation.'
+}
+$null = New-Item -ItemType Directory -Path $folder
+$installed = $false
+$process = $null
+$full = $false
+$short = $false
+$defaults = Join-Path $root 'default.toml'
+$sample = Join-Path $program 'sample.toml'
+$restore = $false
+try {
+    Invoke-Setup install
+    $installed = $true
+    $svc = Get-CimInstance Win32_Service -Filter "Name='WinDSCP'"
+    if ($svc.Name -cne 'WinDSCP' -or $svc.DisplayName -cne 'WinDSCP' -or $svc.StartMode -ne 'Auto' -or $svc.StartName -ne 'LocalSystem' -or $svc.State -ne 'Running') { throw 'Service did not auto-start as LocalSystem' }
+    if (!(Test-SystemPath)) { throw 'System PATH missing installation folder' }
+    foreach ($name in 'default.toml','sample.toml') {
+        $source = Join-Path $root $name
+        $installedFile = Join-Path $program $name
+        if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $installedFile).Hash) { throw "Template mismatch for $name" }
+        Invoke-Client check $installedFile
+    }
+    Wait-Snapshot '^running \w+ rules=4 tracked=[0-4]\b'
+    if ([IO.File]::ReadAllText($config) -cne [IO.File]::ReadAllText($defaults)) { throw 'Unexpected first-run rules' }
+    $defaultList = @(Invoke-Client list)
+    foreach ($name in 'wuauserv','DoSvc','UsoSvc','BITS') {
+        if (@($defaultList -cmatch "^2\tService\t$name\t").Count -ne 1) { throw "Missing DSCP 2 for $name" }
+    }
+    if ((Invoke-Client path) -ne $config) { throw 'Unexpected configuration path' }
+    if (!(Get-Acl -LiteralPath $data).AreAccessRulesProtected) { throw 'ProgramData directory ACL is not protected' }
+    Write-Output 'PASS: machine PATH, automatic LocalSystem service, four update rules, protected directory'
+    # Prove import-sample reads the installed file, even when the working directory contains a different copy.
+    $restore = $true
+    $original = [IO.File]::ReadAllBytes($sample)
+    try {
+        [IO.File]::WriteAllLines($sample, [string[]]@('version = 1','rules = []'))
+        Invoke-Client import-sample
+    } finally {
+        [IO.File]::WriteAllBytes($sample, $original)
+    }
+    Wait-Snapshot '^running \w+ rules=0 tracked=0'
+    Restart-Service -Name WinDSCP -ErrorAction Stop
+    Wait-Snapshot '^running \w+ rules=0 tracked=0'
+    Write-Output 'PASS: external sample and preservation of an empty global configuration across restart'
+    Copy-Item -LiteralPath (Join-Path $env:WINDIR 'System32\cmd.exe') -Destination $probe
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $probe
+    $psi.Arguments = '/d /q'
+    $psi.WindowStyle = 'Hidden'
+    $psi.CreateNoWindow = $true
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $process = [Diagnostics.Process]::Start($psi)
+    $match = "APPLIED pid=$($process.Id) dscp="
+    $short = $true
+    Invoke-Client set exe $probeName 2
+    Wait-Snapshot ($match+'2 ')
+    $full = $true
+    Invoke-Client set exe $probe 4
+    Wait-Snapshot ($match+'4 ')
+    Invoke-Client set exe $probe 8
+    Wait-Snapshot ($match+'8 ')
+    Invoke-Client remove exe $probe
+    $full = $false
+    Wait-Snapshot ($match+'2 ')
+    Restart-Service -Name WinDSCP -ErrorAction Stop
+    Wait-Snapshot ($match+'2 ')
+    Invoke-Client remove exe $probeName
+    $short = $false
+    Wait-Snapshot '^running \w+ rules=0 tracked=0'
+    if ($process.HasExited) {throw 'Target exited unexpectedly'}
+    Write-Output 'PASS: filename, full path, hot edit, fallback, service restart, removal with target still running'
+} finally {
+    if ($process) {
+        $process.StandardInput.Close()
+        if (!$process.WaitForExit(5000)) { $process.Kill(); $process.WaitForExit() }
+        $process.Dispose()
+    }
+    if ($installed) {
+        if ($full) { & $cli remove exe $probe }
+        if ($short) { & $cli remove exe $probeName }
+        if ($restore) {
+            Invoke-Client apply $defaults
+            Wait-Snapshot '^running \w+ rules=4 tracked=[0-4]\b'
+        }
+        if (!$KeepInstalled) {
+            Invoke-Setup uninstall
+            if ((Get-Service -Name WinDSCP -ErrorAction SilentlyContinue) -or (Test-SystemPath) -or (Test-Path -LiteralPath $cli)) {throw 'Incomplete uninstall'}
+            if (!(Test-Path -LiteralPath $config)) {throw 'Uninstall removed configuration'}
+            Write-Output 'PASS: uninstalled service, program and PATH entry, preserved global config'
+        }
+    }
+    if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe }
+}

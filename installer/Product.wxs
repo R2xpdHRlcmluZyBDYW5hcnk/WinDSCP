@@ -1,0 +1,32 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="windscp" Manufacturer="windscp" Language="1033" Version="$(var.Version)"
+           UpgradeCode="C5FAE789-B149-431D-8E54-2F3523183B1B" Scope="perMachine" InstallerVersion="500">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of windscp is installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="WinDSCP">
+        <Component Id="Service" Guid="90E9129D-C173-4F35-AA02-8084791D371C" Bitness="always64">
+          <File Id="DscpExe" Source="target\release\windscp.exe" KeyPath="yes" />
+          <ServiceInstall Id="Register" Name="WinDSCP" DisplayName="WinDSCP"
+            Description="Applies per-process outbound DSCP tags using Windows Job Objects."
+            Arguments="run-service" Type="ownProcess" Start="auto" ErrorControl="normal"
+            Vital="yes" Account="LocalSystem" />
+          <ServiceControl Id="Control" Name="WinDSCP" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+          <Environment Id="MachinePath" Name="PATH" Value="[INSTALLFOLDER]" Part="last"
+            Action="set" System="yes" Permanent="no" />
+        </Component>
+        <Component Id="DefaultConfig" Guid="E61556AD-45A0-44F0-9A04-BD0B242190E0" Bitness="always64">
+          <File Source="default.toml" KeyPath="yes" />
+        </Component>
+        <Component Id="Example" Guid="EEE90C4C-464F-443E-A7B4-B387011CA2DB" Bitness="always64">
+          <File Source="sample.toml" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Main" Title="windscp" Level="1">
+      <ComponentRef Id="Service" />
+      <ComponentRef Id="DefaultConfig" />
+      <ComponentRef Id="Example" />
+    </Feature>
+  </Package>
+</Wix>

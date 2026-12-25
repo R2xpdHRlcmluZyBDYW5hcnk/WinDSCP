@@ -1,0 +1,10 @@
+/target/
+/dist/
+*.wixpdb
+*.etl
+*.log
+.vscode/
+.idea/
+/.wix/
+/config.toml
+/config-*.toml
