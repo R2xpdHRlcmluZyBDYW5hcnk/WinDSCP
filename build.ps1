@@ -1,6 +1,9 @@
 #Requires -Version 5.1
 [CmdletBinding()]
-param()
+param(
+    [ValidateSet('x64','arm64')]
+    [string]$Architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 function Invoke-BuildStep {
@@ -8,13 +11,24 @@ function Invoke-BuildStep {
     & $Program @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Program failed with exit code $LASTEXITCODE" }
 }
+function Test-BinaryArchitecture([string]$Path) {
+    $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Path).Path)
+    $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+    $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+    $expected = @{ x64 = 0x8664; arm64 = 0xaa64 }
+    if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or $machine -ne $expected[$Architecture]) {
+        throw "Expected a native $Architecture PE file at $Path. Check the Rust host toolchain and WiX architecture."
+    }
+}
 Push-Location -LiteralPath $PSScriptRoot
 try {
     $version = (Get-Content -LiteralPath 'Cargo.toml' | Select-String '^version = "(\d+\.\d+\.\d+)"$').Matches[0].Groups[1].Value
     $wixVersion = '5.0.2'
     $extension = 'WixToolset.BootstrapperApplications.wixext'
-    $outFile = "dist\windscp-$version-x64-Setup.exe"
+    $Architecture = $Architecture.ToLowerInvariant()
+    $outFile = "dist\windscp-$version-$Architecture-Setup.exe"
     Invoke-BuildStep cargo @('build','--locked','--release')
+    Test-BinaryArchitecture '.\target\release\windscp.exe'
     Invoke-BuildStep '.\target\release\windscp.exe' @('check','default.toml')
     Invoke-BuildStep '.\target\release\windscp.exe' @('check','sample.toml')
     $null = New-Item -ItemType Directory -Force -Path 'target\installer','dist'
@@ -28,8 +42,9 @@ try {
     if (!(Test-Path -LiteralPath ".wix\extensions\$extension\$wixVersion\wixext5\$extension.dll")) {
         Invoke-BuildStep $wix @('extension','add',"$extension/$wixVersion")
     }
-    Invoke-BuildStep $wix @('build','installer\Product.wxs','-arch','x64','-d',"Version=$version",'-intermediateFolder','target\installer\product','-pdbtype','none','-o','target\installer\WinDSCP.msi')
-    Invoke-BuildStep $wix @('build','installer\Bundle.wxs','-arch','x64','-d',"Version=$version",'-ext',$extension,'-intermediateFolder','target\installer\bundle','-pdbtype','none','-o',$outFile)
+    Invoke-BuildStep $wix @('build','installer\Product.wxs','-arch',$Architecture,'-d',"Version=$version",'-intermediateFolder','target\installer\product','-pdbtype','none','-o','target\installer\WinDSCP.msi')
+    Invoke-BuildStep $wix @('build','installer\Bundle.wxs','-arch',$Architecture,'-d',"Version=$version",'-ext',$extension,'-intermediateFolder','target\installer\bundle','-pdbtype','none','-o',$outFile)
+    Test-BinaryArchitecture $outFile
     $digest = (Get-FileHash -LiteralPath $outFile -Algorithm SHA256).Hash.ToLowerInvariant()
     "$digest  $([IO.Path]::GetFileName($outFile))" | Set-Content -LiteralPath "$outFile.sha256" -Encoding ascii
     Get-Item -LiteralPath $outFile

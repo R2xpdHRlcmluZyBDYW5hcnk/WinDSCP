@@ -1,10 +1,17 @@
 # windscp
 
-windscp 在 Windows 10/11 x64 上以系统服务运行。它把选中的进程加入 Windows Job Object，由系统为这些进程的出站流量设置 0 到 63 的 DSCP。无需 WinDivert。路由器怎样使用这些值取决于自己的规则。
+windscp 支持 Windows 10/11 x64 和 Windows 11 ARM64。它以系统服务运行，把选中的进程加入 Windows Job Object，由系统为这些进程的出站流量设置 0 到 63 的 DSCP。无需 WinDivert。路由器怎样使用这些值取决于自己的规则。
 
 ## 安装与首次使用
 
-从仓库的 **Releases** 下载 `windscp-0.1.2-x64-Setup.exe` 和同名的 `.sha256` 文件。静默安装可在 PowerShell 中使用下面的命令。
+从仓库的 **Releases** 下载对应平台的安装包和同名的 `.sha256` 文件。在“设置 → 系统 → 系统信息”中查看系统类型。
+
+| 系统类型 | 安装包 |
+| --- | --- |
+| 基于 x64 的处理器 | `windscp-0.1.2-x64-Setup.exe` |
+| 基于 ARM64 的处理器 | `windscp-0.1.2-arm64-Setup.exe` |
+
+以下 PowerShell 安装和卸载示例使用 x64 文件名。ARM64 设备请把文件名中的 `x64` 改为 `arm64`。
 
 ```powershell
 Start-Process .\windscp-0.1.2-x64-Setup.exe -ArgumentList '/install /quiet /norestart' -Wait
@@ -26,8 +33,6 @@ windscp list
 | 运行快照 | %ProgramData%\WinDSCP\status.txt |
 | 初始配置 | %ProgramFiles%\WinDSCP\default.toml |
 | 参考配置 | %ProgramFiles%\WinDSCP\sample.toml |
-
-安装器将 [default.toml](default.toml) 和 [sample.toml](sample.toml) 作为独立文件安装在程序旁边。两个文件都只包含下表中的四条规则，规则内容没有编译进 windscp.exe。
 
 服务启动时仅在全局配置文件不存在的情况下读取并校验 default.toml，校验成功后才创建全局配置。升级或重启会保留已有配置，包括用户主动清空的规则列表。日常修改请使用 CLI 或编辑 ProgramData 中的 config.toml。
 
@@ -87,14 +92,6 @@ dscp = 2
 
 服务每轮扫描后等待 500 毫秒，CLI 写入使用单写入锁、同目录临时文件和原子替换。更改无需重启服务。手动编辑出现语法错误时会报告 degraded，继续使用内存中上一份有效配置。服务重启时如果文件仍无效则从空规则开始。配置错误可通过 check 定位，再用 apply 应用修复好的文件。
 
-## 验证和限制
-
-- status 显示服务状态、配置版本以及每个匹配进程的结果。APPLIED 表示已设置并读回 Job 标志，实际网卡发包和路由决策应另行验证。快照变化时刷新，空闲时约每 10 秒刷新一次。
-- 应用启动到被发现有时间差，早于绑定的首包可能漏标。若出口按首包选择，请在 APPLIED 后新建连接。热更新可能改变旧连接后续包的标记，路由器已有连接状态未必随之改变。
-- 规则作用于整个进程，无法分离同一进程中的不同用途。多个服务共用宿主时，轮询检测到变化后会撤掉服务标记，变化到检测之间存在时间窗。P2P、代理和 VPN 可能改变实际发包进程。
-- 每个目标进程独占一个作业，子进程单独匹配。Windows 不允许进程脱离已加入的作业。删除规则或正常停止服务会关闭作业网络控制，作业关系可保留至进程退出。异常终止服务后应恢复服务并检查状态，必要时重启目标程序。不会因关闭作业句柄终止程序。
-- 受保护进程、关键进程和已有不兼容作业的进程可能跳过或报错。服务不会尝试绕过这些限制。在游戏或反作弊程序上使用前自行评估兼容性。
-
 ## 升级与卸载
 
 升级前提高 Cargo.toml 中的三段版本号。安装更高版本会保留现有全局配置。可在 Windows 已安装的应用中卸载，或使用原安装包。
@@ -107,7 +104,7 @@ Start-Process .\windscp-0.1.2-x64-Setup.exe -ArgumentList '/uninstall /quiet /no
 
 ## 构建与测试
 
-在 Windows x64 上安装 Rust stable MSVC 工具链、Visual Studio C++ 构建工具、Windows SDK 和 .NET 8 或更高版本 SDK。构建脚本在 target 下安装指定版本的 WiX 5 工具并使用本地扩展缓存。最终交付物为 dist 下的 EXE 和校验文件。
+在目标架构的 Windows 上安装对应的 Rust stable MSVC 工具链、Visual Studio C++ 构建工具、Windows SDK 和 .NET 8 或更高版本 SDK。构建脚本在 target 下安装指定版本的 WiX 5 工具，校验服务程序和安装包的 PE 架构。输出位于 dist 目录。
 
 ```powershell
 cargo fmt --all --check
@@ -117,15 +114,6 @@ cargo test --locked
 ```
 
 推送到 main、提交拉取请求或手动运行 **Windows installer** 会触发构建。在干净的 Windows runner 上，tests/installer.ps1 会安装服务、启动专用测试进程、验证实时更改及重启、卸载并检查 PATH 和配置。不要在已有安装的机器上运行这个安装测试。
-
-## 发布
-
-先更新 Cargo.toml 和 Cargo.lock 中的版本号。**Release Windows installer** 会复用完整的构建和安装测试，验证 SHA-256 后，将 EXE、校验文件和 MIT 许可证附到 GitHub Release。Actions 临时产物保留 3 天，Release 附件独立保存。
-
-- 在 Actions 中从 main 手动运行发布工作流。默认创建草稿，检查附件后可在 Releases 页面发布。取消勾选草稿选项可直接发布。
-- 也可以推送与 Cargo.toml 版本一致的标签，例如 `v0.1.2`，触发自动发布。已存在的同名发布或草稿不会被覆盖。
-
-Windows API 参考：[作业的网络控制](https://learn.microsoft.com/zh-cn/windows/win32/api/winnt/ns-winnt-jobobject_net_rate_control_information)、[作业对象](https://learn.microsoft.com/zh-cn/windows/win32/procthread/job-objects)、[进程权限与嵌套限制](https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-assignprocesstojobobject)、[读取 AUMID](https://learn.microsoft.com/en-us/windows/win32/api/appmodel/nf-appmodel-getapplicationusermodelid)。
 
 ## 许可证
 

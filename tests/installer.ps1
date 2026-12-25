@@ -5,8 +5,9 @@ param([switch]$KeepInstalled)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $version = (Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') | Select-String '^version = "(\d+\.\d+\.\d+)"$').Matches[0].Groups[1].Value
-$setup = @(Get-Item -LiteralPath (Join-Path $root "dist\windscp-$version-x64-Setup.exe"))
-if ($setup.Count -ne 1) { throw 'Expected one x64 installer in dist' }
+$arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+$setup = @(Get-Item -LiteralPath (Join-Path $root "dist\windscp-$version-$arch-Setup.exe"))
+if ($setup.Count -ne 1) { throw "Expected one $arch installer in dist" }
 $program = Join-Path $env:ProgramFiles 'WinDSCP'
 $cli = Join-Path $program 'windscp.exe'
 $data = Join-Path $env:ProgramData 'WinDSCP'
