@@ -2,9 +2,9 @@ name: Windows installer
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -37,4 +37,4 @@ jobs:
             dist/*-Setup.exe.sha256
             dist/LICENSE
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 3
