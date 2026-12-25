@@ -1,14 +1,15 @@
 use crate::{
     config::{Config, Kind, key, leaf},
+    divert::{Routes, Target, Worker},
     store::{self, CONFIG, STATUS},
-    win::{self, Job, Process},
+    win::{self, Process},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     ffi::OsString,
     path::Path,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 use windows_service::{
@@ -39,81 +40,58 @@ pub fn state() -> String {
 
 #[derive(Default)]
 struct Engine {
-    jobs: BTreeMap<u32, Job>,
+    worker: Option<Worker>,
+    tracked: usize,
+    failure: Option<(Instant, String)>,
 }
 impl Engine {
-    fn mark(&mut self, p: &Process, dscp: u8) -> Result<()> {
-        if let Some(job) = self.jobs.get_mut(&p.pid)
-            && job.created == p.created
-        {
-            if job.mark != Some(dscp) {
-                job.change(Some(dscp))?;
-            }
-            return Ok(());
-        }
-        self.jobs.remove(&p.pid);
-        if !p.id.services.is_empty() {
-            // Recheck immediately before the non-reversible job association.
-            let now = win::services()?;
-            ensure!(
-                now.get(&p.pid) == Some(&p.id.services),
-                "service ownership changed"
-            );
-        }
-        self.jobs.insert(p.pid, Job::attach(p, dscp)?);
-        Ok(())
-    }
-
-    fn retire(&mut self, keep: &HashSet<u32>, messages: &mut Vec<String>) {
-        self.jobs.retain(|pid, job| {
-            if keep.contains(pid) {
-                return true;
-            }
-            match job.change(None) {
-                Ok(()) => false,
-                Err(e) => {
-                    messages.push(format!("ERROR pid={pid} clear failed: {e:#}"));
-                    true
-                }
-            }
-        });
-    }
-
     fn scan(&mut self, c: &Config) -> Result<Vec<String>> {
-        let mut keep = HashSet::new();
+        self.tracked = 0;
+        if c.rules.is_empty() {
+            self.worker = None;
+            self.failure = None;
+            return Ok(Vec::new());
+        }
+        if let Some((when, error)) = &self.failure
+            && when.elapsed() < Duration::from_secs(5)
+        {
+            anyhow::bail!("{error}");
+        }
+        self.failure = None;
+        let mut routes = Routes {
+            config: Some(Arc::new(c.clone())),
+            ..Default::default()
+        };
         let mut messages = vec![];
-        if !c.rules.is_empty() {
-            let need_apps = c
-                .rules
-                .iter()
-                .any(|r| matches!(r.kind, Kind::Appid | Kind::Package));
-            let need_services = c.rules.iter().any(|r| r.kind == Kind::Service);
-            let names: HashSet<_> = c
-                .rules
-                .iter()
-                .filter(|r| r.kind == Kind::Exe)
-                .map(|r| key(leaf(&r.target)))
-                .collect();
-            let mut services = if need_services {
-                win::services()?
-            } else {
-                Default::default()
-            };
-            for (pid, exe) in win::processes()? {
-                let matched_service = services.get(&pid).is_some_and(|names| {
-                    names
-                        .iter()
-                        .any(|s| c.rules.iter().any(|r| r.same(Kind::Service, s)))
-                });
-                let matched_name = names.contains(&key(&exe));
-                if !need_apps && !matched_name && !matched_service {
-                    continue;
-                }
-                let p = match Process::inspect(
-                    pid,
-                    services.remove(&pid).unwrap_or_default(),
-                    need_apps,
-                ) {
+        let need_apps = c
+            .rules
+            .iter()
+            .any(|r| matches!(r.kind, Kind::Appid | Kind::Package));
+        let need_services = c.rules.iter().any(|r| r.kind == Kind::Service);
+        let names: HashSet<_> = c
+            .rules
+            .iter()
+            .filter(|r| r.kind == Kind::Exe)
+            .map(|r| key(leaf(&r.target)))
+            .collect();
+        let mut services = if need_services {
+            win::services()?
+        } else {
+            Default::default()
+        };
+        for (pid, exe) in win::processes()? {
+            routes.known.insert(pid);
+            let matched_service = services.get(&pid).is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|s| c.rules.iter().any(|r| r.same(Kind::Service, s)))
+            });
+            let matched_name = names.contains(&key(&exe));
+            if !need_apps && !matched_name && !matched_service {
+                continue;
+            }
+            let p =
+                match Process::inspect(pid, services.remove(&pid).unwrap_or_default(), need_apps) {
                     Ok(p) => p,
                     Err(e) => {
                         if matched_name || matched_service {
@@ -122,24 +100,29 @@ impl Engine {
                         continue;
                     }
                 };
-                match c.select(&p.id) {
-                    Ok(Some(r)) => {
-                        let summary =
-                            format!("pid={pid} dscp={} {:?} {}", r.dscp, r.kind, r.target);
-                        match self.mark(&p, r.dscp) {
-                            Ok(()) => {
-                                keep.insert(pid);
-                                messages.push(format!("APPLIED {summary}"));
-                            }
-                            Err(e) => messages.push(format!("ERROR {summary}: {e:#}")),
-                        }
-                    }
-                    Err(e) => messages.push(format!("SKIP pid={pid} {e:#}")),
-                    Ok(None) => (),
+            match c.select(&p.id) {
+                Ok(Some(r)) => {
+                    let summary = format!("pid={pid} dscp={} {:?} {}", r.dscp, r.kind, r.target);
+                    routes.marked.insert(
+                        pid,
+                        Target {
+                            process: p,
+                            dscp: r.dscp,
+                        },
+                    );
+                    messages.push(format!("MATCHED {summary}"));
                 }
+                Err(e) => messages.push(format!("SKIP pid={pid} {e:#}")),
+                Ok(None) => (),
             }
         }
-        self.retire(&keep, &mut messages);
+        let tracked = routes.marked.len();
+        if let Some(worker) = &mut self.worker {
+            worker.update(routes)?;
+        } else {
+            self.worker = Some(Worker::start(routes)?);
+        }
+        self.tracked = tracked;
         messages.sort();
         Ok(messages)
     }
@@ -199,13 +182,17 @@ fn run(dir: &Path, stop: mpsc::Receiver<()>) -> Result<()> {
         let mut messages = match engine.scan(&live.config) {
             Ok(lines) => lines,
             Err(e) => {
-                let mut errors = vec![format!("ERROR snapshot failed: {e:#}")];
-                engine.retire(&HashSet::new(), &mut errors);
-                errors
+                engine.worker = None;
+                engine
+                    .failure
+                    .get_or_insert_with(|| (Instant::now(), format!("{e:#}")));
+                vec![format!("ERROR marking unavailable: {e:#}")]
             }
         };
         let state = if let Some(err) = &live.error {
             messages.insert(0, format!("ERROR {err}"));
+            "degraded"
+        } else if engine.failure.is_some() {
             "degraded"
         } else {
             "running"
@@ -214,14 +201,19 @@ fn run(dir: &Path, stop: mpsc::Receiver<()>) -> Result<()> {
             "{state} {} rules={} tracked={}\n{}\n",
             live.rev,
             live.config.rules.len(),
-            engine.jobs.len(),
+            engine.tracked,
             messages.join("\n")
         );
-        if (text != last || heartbeat.elapsed() >= Duration::from_secs(10))
-            && store::atomic_write(&dir.join(STATUS), &text).is_ok()
-        {
-            last = text;
-            heartbeat = Instant::now();
+        if text != last || heartbeat.elapsed() >= Duration::from_secs(5) {
+            let mut output = text.clone();
+            if let Some(worker) = &engine.worker {
+                output.push_str(&worker.status());
+                output.push('\n');
+            }
+            if store::atomic_write(&dir.join(STATUS), &output).is_ok() {
+                last = text;
+                heartbeat = Instant::now();
+            }
         }
         if !matches!(
             stop.recv_timeout(POLL),
@@ -230,13 +222,8 @@ fn run(dir: &Path, stop: mpsc::Receiver<()>) -> Result<()> {
             break;
         }
     }
-    let mut errors = Vec::new();
-    engine.retire(&HashSet::new(), &mut errors);
-    store::atomic_write(
-        &dir.join(STATUS),
-        &format!("stopped\n{}\n", errors.join("\n")),
-    )?;
-    ensure!(errors.is_empty(), "{}", errors.join("\n"));
+    drop(engine);
+    store::atomic_write(&dir.join(STATUS), "stopped\n")?;
     Ok(())
 }
 

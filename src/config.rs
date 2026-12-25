@@ -27,7 +27,7 @@ pub struct Rule {
     pub dscp: u8,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub version: u8,
@@ -163,31 +163,33 @@ impl Config {
     // More specific identities win independently of the order in the file.
     pub fn select(&self, id: &Identity) -> Result<Option<&Rule>> {
         let match_kind = |kind, value: &str| self.rules.iter().find(|r| r.same(kind, value));
-        if let Some(r) = id
+        let file = leaf(&id.path);
+        let service = id
             .services
             .iter()
-            .find_map(|s| match_kind(Kind::Service, s))
-        {
-            if id.services.len() != 1 {
-                bail!("shared service host, skipped {}", r.target);
-            }
-            return Ok(Some(r));
-        }
-        let file = leaf(&id.path);
-        if file.eq_ignore_ascii_case("svchost.exe") {
-            return Ok(None);
-        }
-        Ok(id
-            .appid
+            .find_map(|s| match_kind(Kind::Service, s));
+        let app = id.appid.as_deref().and_then(|s| match_kind(Kind::Appid, s));
+        let package = id
+            .package
             .as_deref()
-            .and_then(|v| match_kind(Kind::Appid, v))
-            .or_else(|| {
-                id.package
-                    .as_deref()
-                    .and_then(|v| match_kind(Kind::Package, v))
-            })
-            .or_else(|| match_kind(Kind::Exe, &id.path))
-            .or_else(|| match_kind(Kind::Exe, file)))
+            .and_then(|s| match_kind(Kind::Package, s));
+        let path = match_kind(Kind::Exe, &id.path);
+        let name = match_kind(Kind::Exe, file);
+        let winner = crate::mark::select(
+            service.is_some(),
+            id.services.len(),
+            file.eq_ignore_ascii_case("svchost.exe"),
+            app.is_some(),
+            package.is_some(),
+            path.is_some(),
+            name.is_some(),
+        );
+        if let Some(rule) = service
+            && winner != 0
+        {
+            bail!("shared service host, skipped {}", rule.target);
+        }
+        Ok([service, app, package, path, name, None][winner])
     }
 }
 

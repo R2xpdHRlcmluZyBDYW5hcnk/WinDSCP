@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('x64','arm64')]
+    [ValidateSet('x64')]
     [string]$Architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
 )
 $ErrorActionPreference = 'Stop'
@@ -15,13 +15,23 @@ function Test-BinaryArchitecture([string]$Path) {
     $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Path).Path)
     $pe = [BitConverter]::ToInt32($bytes, 0x3c)
     $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
-    $expected = @{ x64 = 0x8664; arm64 = 0xaa64 }
-    if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or $machine -ne $expected[$Architecture]) {
+    $expected = 0x8664
+    if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or $machine -ne $expected) {
         throw "Expected a native $Architecture PE file at $Path. Check the Rust host toolchain and WiX architecture."
     }
 }
 Push-Location -LiteralPath $PSScriptRoot
 try {
+    . .\dependencies.ps1
+    $divert = Get-VerifiedArchive 'WinDivert-2.2.2-A.zip' 'https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip' '63CB41763BB4B20F600B6DE04E991A9C2BE73279E317D4D82F237B150C5F3F15'
+    $source = Get-VerifiedArchive 'WinDivert-source.zip' 'https://codeload.github.com/basil00/WinDivert/zip/refs/tags/v2.2.2' '65EC79C9E6AFA99F648A3F4D1F6DB794640B40D0B65BD438770EA503EE14ECB7'
+    Expand-Archive -LiteralPath $divert -DestinationPath 'target\vendor' -Force
+    $vendor = 'target\vendor\WinDivert-2.2.2-A'
+    $driver = Join-Path $vendor 'x64\WinDivert64.sys'
+    Test-BinaryArchitecture $driver
+    Test-BinaryArchitecture (Join-Path $vendor 'x64\WinDivert.dll')
+    if ((Get-AuthenticodeSignature -FilePath $driver).Status -ne 'Valid') { throw 'WinDivert driver signature is invalid' }
+    Copy-Item -LiteralPath $source -Destination 'target\vendor\WinDivert-source.zip' -Force
     $version = (Get-Content -LiteralPath 'Cargo.toml' | Select-String '^version = "(\d+\.\d+\.\d+)"$').Matches[0].Groups[1].Value
     $wixVersion = '5.0.2'
     $extension = 'WixToolset.BootstrapperApplications.wixext'

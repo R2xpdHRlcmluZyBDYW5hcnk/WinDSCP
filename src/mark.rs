@@ -1,0 +1,114 @@
+//! The same executable functions are compiled by Cargo and checked by Verus.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+// The DS field starts at bit 2 in the first IPv4 word, bit 6 in IPv6.
+// A value outside 0..63 means pass through, including ambiguous ownership.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        mark >= 64 ==> out == old_word,
+        !six ==> (out & 0xff03u16) == (old_word & 0xff03u16),
+        six ==> (out & 0xf03fu16) == (old_word & 0xf03fu16),
+        mark < 64 && !six ==> ((out >> 2u16) & 63u16) == (mark as u16),
+        mark < 64 && six ==> ((out >> 6u16) & 63u16) == (mark as u16),
+))]
+pub fn tag(old_word: u16, mark: u8, six: bool) -> u16 {
+    if mark >= 64 {
+        return old_word;
+    }
+    let value = mark as u16;
+    if six {
+        let word = (old_word & 0xf03f) | (value << 6);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(value < 64u16 ==> (((old_word & 0xf03fu16) | (value << 6u16)) & 0xf03fu16)
+                == (old_word & 0xf03fu16)) by(bit_vector);
+            assert(value < 64u16 ==> ((((old_word & 0xf03fu16) | (value << 6u16)) >> 6u16) & 63u16)
+                == value) by(bit_vector);
+        }
+        word
+    } else {
+        let word = (old_word & 0xff03) | (value << 2);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(value < 64u16 ==> (((old_word & 0xff03u16) | (value << 2u16)) & 0xff03u16)
+                == (old_word & 0xff03u16)) by(bit_vector);
+            assert(value < 64u16 ==> ((((old_word & 0xff03u16) | (value << 2u16)) >> 2u16) & 63u16)
+                == value) by(bit_vector);
+        }
+        word
+    }
+}
+
+// 0 means no candidate. A disagreement is absorbing, even on subsequent merges.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        a == 0 ==> out == b,
+        b == 0 ==> out == a,
+        a == b ==> out == a,
+        a != 0 && b != 0 && a != b ==> out == 0xffffffffu32,
+        a == 0xffffffffu32 || b == 0xffffffffu32 ==> out == 0xffffffffu32,
+))]
+pub fn merge(a: u32, b: u32) -> u32 {
+    if a == 0 {
+        b
+    } else if b == 0 || a == b {
+        a
+    } else {
+        u32::MAX
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out < 64 ==> owner > 4 && owner != 0xffffffffu32 && owner == selected && live && out == value,
+        owner > 4 && owner != 0xffffffffu32 && owner == selected && live && value < 64 ==> out == value,
+        owner <= 4 || owner == 0xffffffffu32 || owner != selected || !live || value >= 64 ==> out == 255,
+))]
+pub fn decision(owner: u32, selected: u32, live: bool, value: u8) -> u8 {
+    if owner > 4 && owner != u32::MAX && owner == selected && live && value < 64 {
+        value
+    } else {
+        255
+    }
+}
+
+// Input booleans are exact matches in the validated rule file. Return the
+// candidate index, or 5 for no eligible rule. A shared host vetoes fallback.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out <= 5,
+        out == 0 <==> service && tenants == 1,
+        service && tenants != 1 ==> out == 5,
+        host && !(service && tenants == 1) ==> out == 5,
+        out == 1 <==> !service && !host && app,
+        out == 2 <==> !service && !host && !app && package,
+        out == 3 <==> !service && !host && !app && !package && path,
+        out == 4 <==> !service && !host && !app && !package && !path && name,
+        !service && !app && !package && !path && !name ==> out == 5,
+))]
+pub fn select(
+    service: bool,
+    tenants: usize,
+    host: bool,
+    app: bool,
+    package: bool,
+    path: bool,
+    name: bool,
+) -> usize {
+    if service {
+        if tenants == 1 { 0 } else { 5 }
+    } else if host {
+        5
+    } else if app {
+        1
+    } else if package {
+        2
+    } else if path {
+        3
+    } else if name {
+        4
+    } else {
+        5
+    }
+}

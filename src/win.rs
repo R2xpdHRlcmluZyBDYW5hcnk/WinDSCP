@@ -1,16 +1,11 @@
 use crate::config::Identity;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::Result;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::{
-    collections::HashMap,
-    io,
-    mem::{size_of, size_of_val},
-    ptr::{null, null_mut},
-};
+use std::{collections::HashMap, io, mem::size_of, ptr::null};
 use windows_sys::Win32::{
     Foundation::*,
     Storage::Packaging::Appx::{GetApplicationUserModelId, GetPackageFamilyName},
-    System::{Diagnostics::ToolHelp::*, JobObjects::*, Services::*, Threading::*},
+    System::{Diagnostics::ToolHelp::*, Services::*, Threading::*},
 };
 
 fn check(ok: i32) -> Result<()> {
@@ -21,7 +16,7 @@ fn check(ok: i32) -> Result<()> {
 }
 fn owned(raw: HANDLE) -> Result<OwnedHandle> {
     ensure_handle(raw)?;
-    // Only called with new process, snapshot or job handles that CloseHandle owns.
+    // Only called with new process or snapshot handles that CloseHandle owns.
     Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
 }
 fn ensure_handle(raw: HANDLE) -> Result<()> {
@@ -125,34 +120,21 @@ pub fn services() -> Result<HashMap<u32, Vec<String>>> {
     Ok(rows)
 }
 
-fn born(h: HANDLE) -> Result<u64> {
-    let mut start = FILETIME::default();
-    let mut end = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    unsafe {
-        check(GetProcessTimes(
-            h,
-            &mut start,
-            &mut end,
-            &mut kernel,
-            &mut user,
-        ))?;
-    }
-    Ok((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime))
-}
-
 pub struct Process {
     pub pid: u32,
-    pub created: u64,
     pub id: Identity,
     _handle: OwnedHandle,
 }
 impl Process {
     pub fn inspect(pid: u32, services: Vec<String>, apps: bool) -> Result<Self> {
-        let handle = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
+        let handle = owned(unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        })?;
         let h = handle.as_raw_handle();
-        let created = born(h)?;
         let mut path = vec![0u16; 32768];
         let mut n = path.len() as u32;
         unsafe {
@@ -176,147 +158,37 @@ impl Process {
         }
         Ok(Self {
             pid,
-            created,
             id,
             _handle: handle,
         })
     }
 }
 
-pub struct Job {
-    job: OwnedHandle,
-    pub created: u64,
-    pub mark: Option<u8>,
-}
-impl Job {
-    pub fn attach(p: &Process, dscp: u8) -> Result<Self> {
-        let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE;
-        let proc = owned(unsafe { OpenProcess(rights, 0, p.pid) }).context("open target")?;
-        let h = proc.as_raw_handle();
-        ensure!(born(h)? == p.created, "process changed");
-        let mut critical = 0;
-        unsafe {
-            check(IsProcessCritical(h, &mut critical)).context("critical flag")?;
-        }
-        ensure!(critical == 0, "critical process, skipped");
-        let name: Vec<u16> = format!("Global\\WinDSCP-{}-{:016x}\0", p.pid, p.created)
-            .encode_utf16()
-            .collect();
-        let raw = unsafe {
-            SetLastError(0);
-            CreateJobObjectW(null(), name.as_ptr())
-        };
-        let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-        let job = owned(raw).context("create job")?;
-        if existed {
-            // Do not assign a process to a pre-existing named object.
-            let mut member = 0;
-            unsafe {
-                check(IsProcessInJob(h, raw, &mut member))?;
-            }
-            ensure!(member != 0, "existing job does not own target");
-        } else {
-            // Children must match independently. Never use a kill-on-close limit.
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
-            unsafe {
-                check(SetInformationJobObject(
-                    raw,
-                    JobObjectExtendedLimitInformation,
-                    (&raw const limits).cast(),
-                    size_of_val(&limits) as u32,
-                ))
-                .context("set silent breakaway")?;
-            }
-        }
-        let mut item = Self {
-            job,
-            created: p.created,
-            mark: None,
-        };
-        item.change(Some(dscp))?;
-        if !existed {
-            unsafe {
-                check(AssignProcessToJobObject(raw, h)).context("assign job")?;
-            }
-        }
-        Ok(item)
-    }
-
-    pub fn change(&mut self, mark: Option<u8>) -> Result<()> {
-        let h = self.job.as_raw_handle();
-        let flags = if mark.is_some() {
-            JOB_OBJECT_NET_RATE_CONTROL_ENABLE | JOB_OBJECT_NET_RATE_CONTROL_DSCP_TAG
-        } else {
-            0
-        };
-        let info = JOBOBJECT_NET_RATE_CONTROL_INFORMATION {
-            MaxBandwidth: 0,
-            ControlFlags: flags,
-            DscpTag: mark.unwrap_or(0),
-        };
-        let len = size_of_val(&info) as u32;
-        let mut actual = JOBOBJECT_NET_RATE_CONTROL_INFORMATION::default();
-        unsafe {
-            check(SetInformationJobObject(
-                h,
-                JobObjectNetRateControlInformation,
-                (&raw const info).cast(),
-                len,
-            ))
-            .context("set job network policy")?;
-            self.mark = mark;
-            check(QueryInformationJobObject(
-                h,
-                JobObjectNetRateControlInformation,
-                (&raw mut actual).cast(),
-                len,
-                null_mut(),
-            ))
-            .context("read job network policy")?;
-        }
-        if actual.ControlFlags != flags || mark.is_some_and(|d| actual.DscpTag != d) {
-            bail!("network policy readback mismatch");
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        if self.mark.is_some() {
-            let _ = self.change(None);
-        }
+impl Process {
+    // An open handle identifies the original instance even if the PID gets reused.
+    pub fn live(&self) -> bool {
+        unsafe { WaitForSingleObject(self._handle.as_raw_handle(), 0) == WAIT_TIMEOUT }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::ensure;
     use std::process::{Command, Stdio};
     #[test]
-    fn windows_job_roundtrip() -> Result<()> {
+    fn process_exit_invalidates_target() -> Result<()> {
         let mut child = Command::new("cmd.exe")
             .args(["/d", "/q"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()?;
-        let result = (|| -> Result<()> {
-            let p = Process::inspect(child.id(), Vec::new(), true).context("inspect child")?;
-            let mut job = Job::attach(&p, 2).context("attach")?;
-            job.change(Some(4)).context("change Some(4)")?;
-            job.change(Some(63)).context("change Some(63)")?;
-            job.change(Some(0)).context("change Some(0)")?;
-            job.change(None).context("change None")?;
-            drop(job);
-            let again = Job::attach(&p, 2).context("reattach")?;
-            drop(again);
-            ensure!(child.try_wait()?.is_none(), "job closed child");
-            Ok(())
-        })();
+        let p = Process::inspect(child.id(), Vec::new(), true)?;
+        assert!(p.live());
         drop(child.stdin.take());
         child.wait()?;
-        result
+        assert!(!p.live());
+        Ok(())
     }
     #[test]
     fn scm_and_snapshot() -> Result<()> {

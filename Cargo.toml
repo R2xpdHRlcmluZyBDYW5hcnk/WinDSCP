@@ -1,8 +1,8 @@
 [package]
 name = "windscp"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
-description = "Mark outbound traffic by Windows process identity with Job Objects"
+description = "Mark outbound traffic by Windows process identity with WinDivert"
 license = "MIT"
 publish = false
 
@@ -13,7 +13,8 @@ serde = {version = "1", features = ["derive"]}
 toml = "0.9"
 windows-service = "0.8"
 windows-sys = {version="0.61.2", features = [
-    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_JobObjects",
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_LibraryLoader",
     "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Services", "Win32_Storage_Packaging_Appx",
     "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_System_Registry", "Win32_System_Com",
@@ -22,3 +23,6 @@ windows-sys = {version="0.61.2", features = [
 [profile.release]
 strip = true
 lto = "thin"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }

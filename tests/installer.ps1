@@ -64,6 +64,11 @@ try {
         Invoke-Client check $installedFile
     }
     Wait-Snapshot '^running \w+ rules=4 tracked=[0-4]\b'
+    Wait-Snapshot '(?m)^WinDivert tcp=\d+ udp=\d+ .*lookup_errors=0 send_errors=0'
+    foreach ($name in 'WinDivert.dll','WinDivert64.sys','WinDivert-LICENSE.txt','WinDivert-source.zip') {
+        if (!(Test-Path -LiteralPath (Join-Path $program $name) -PathType Leaf)) { throw "Missing $name" }
+    }
+    if ((Get-AuthenticodeSignature -FilePath (Join-Path $program 'WinDivert64.sys')).Status -ne 'Valid') { throw 'Invalid driver signature' }
     if ([IO.File]::ReadAllText($config) -cne [IO.File]::ReadAllText($defaults)) { throw 'Unexpected first-run rules' }
     $defaultList = @(Invoke-Client list)
     foreach ($name in 'wuauserv','DoSvc','UsoSvc','BITS') {
@@ -85,19 +90,24 @@ try {
     Restart-Service -Name WinDSCP -ErrorAction Stop
     Wait-Snapshot '^running \w+ rules=0 tracked=0'
     Write-Output 'PASS: external sample and preservation of an empty global configuration across restart'
-    Copy-Item -LiteralPath (Join-Path $env:WINDIR 'System32\cmd.exe') -Destination $probe
+    & cargo build --locked --example udp_probe --manifest-path (Join-Path $root 'Cargo.toml')
+    if ($LASTEXITCODE) { throw 'Could not build UDP test program' }
+    Copy-Item -LiteralPath (Join-Path $root 'target\debug\examples\udp_probe.exe') -Destination $probe
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $probe
-    $psi.Arguments = '/d /q'
     $psi.WindowStyle = 'Hidden'
     $psi.CreateNoWindow = $true
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
     $process = [Diagnostics.Process]::Start($psi)
-    $match = "APPLIED pid=$($process.Id) dscp="
+    if ($process.StandardOutput.ReadLine() -ne 'bound') { throw 'UDP socket was not ready before rule creation' }
+    $match = "MATCHED pid=$($process.Id) dscp="
     $short = $true
     Invoke-Client set exe $probeName 2
     Wait-Snapshot ($match+'2 ')
+    $process.StandardInput.WriteLine('send')
+    Wait-Snapshot '(?m)^WinDivert tcp=0 udp=[1-9]\d* changed=[1-9]\d* .*lookup_errors=0 send_errors=0'
     $full = $true
     Invoke-Client set exe $probe 4
     Wait-Snapshot ($match+'4 ')
@@ -108,6 +118,15 @@ try {
     Wait-Snapshot ($match+'2 ')
     Restart-Service -Name WinDSCP -ErrorAction Stop
     Wait-Snapshot ($match+'2 ')
+    $process.StandardInput.WriteLine('send')
+    Wait-Snapshot '(?m)^WinDivert tcp=0 udp=[1-9]\d* changed=[1-9]\d* .*lookup_errors=0 send_errors=0'
+    $process.StandardInput.Close()
+    if (!$process.WaitForExit(5000) -or $process.ExitCode) { throw 'UDP probe failed' }
+    $process.Dispose()
+    $process = [Diagnostics.Process]::Start($psi)
+    if ($process.StandardOutput.ReadLine() -ne 'bound') { throw 'UDP probe restart failed' }
+    Wait-Snapshot "MATCHED pid=$($process.Id) dscp=2 "
+    Write-Output 'PASS - pre-existing UDP socket, packet marking after service restart, process restart'
     Invoke-Client remove exe $probeName
     $short = $false
     Wait-Snapshot '^running \w+ rules=0 tracked=0'
