@@ -1,0 +1,44 @@
+# WinDSCP
+
+[English](README.md) · 简体中文
+
+WinDSCP 按可执行文件、Windows 服务或应用包为出站 TCP 和 UDP 数据包设置 DSCP 值（0–63），支持 IPv4 和 IPv6。路由器或网络策略决定如何处理这些标记。
+
+## 安装
+
+在 Windows 10 或 11 x64 上，下载[最新版安装包](https://github.com/R2xpdHRlcmluZyBDYW5hcnk/WinDSCP/releases/latest)。安装包本身未签名，内含已签名的 WinDivert 驱动。请先核对下载页提供的 SHA-256 校验值，再以管理员身份运行安装包。
+
+WinDSCP 服务会自动启动。打开新终端，查看已配置的规则和当前匹配的进程。
+
+```powershell
+windscp list
+windscp status
+```
+
+首次安装时，[默认规则](default.toml) 为 `wuauserv`、`DoSvc`、`UsoSvc` 和 `BITS` 设置 DSCP 2。传递优化和 BITS 也可能为其他应用下载内容。
+
+## 管理规则
+
+用 `windscp inspect <PID>` 查询进程的路径、服务和应用标识。多条规则同时匹配时，按下表从上到下的顺序取第一条。
+
+| 匹配目标 | PowerShell 示例 |
+| --- | --- |
+| 服务短名 | `windscp set service DoSvc 8` |
+| 应用用户模型 ID（AUMID） | `windscp set appid 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App' 8` |
+| 包系列名 | `windscp set package 'Microsoft.WindowsCalculator_8wekyb3d8bbwe' 4` |
+| 完整路径 | `windscp set exe 'C:\Tools\example.exe' 8` |
+| 文件名 | `windscp set exe example.exe 4` |
+
+修改规则需要管理员权限，无需重启。将 DSCP 设为 `0` 会把数据包的 DSCP 位清零。要删除表中最后一条规则，运行 `windscp remove exe example.exe`。
+
+WinDSCP 会自动重载 `%ProgramData%\WinDSCP\config.toml`，升级和卸载都会保留该文件。导入 [TOML 配置](sample.toml) 前可用 `windscp check .\rules.toml` 检查格式。**`windscp apply .\rules.toml` 会替换全部规则。**
+
+## 检查流量
+
+`windscp status` 用 `MATCHED` 标出命中规则的进程，`changed` 显示所有进程累计改写的包数。要确认某条连接的实际 DSCP 值，可在网卡上抓包检查。
+
+多个服务共用同一进程时，WinDSCP 会跳过对应的服务规则。数据包归属有冲突时保留原标记。回环流量、IP 分片、ICMP、ESP 和 AH 不在处理范围内。
+
+## 许可证
+
+WinDSCP 采用 [MIT 许可证](LICENSE)。安装包按 LGPLv3 分发 [WinDivert](https://github.com/basil00/WinDivert/releases/tag/v2.2.2)，并附带其许可文本和源代码。
