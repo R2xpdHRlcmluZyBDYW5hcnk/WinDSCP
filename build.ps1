@@ -23,15 +23,20 @@ function Test-BinaryArchitecture([string]$Path) {
 Push-Location -LiteralPath $PSScriptRoot
 try {
     . .\dependencies.ps1
-    $divert = Get-VerifiedArchive 'WinDivert-2.2.2-A.zip' 'https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip' '63CB41763BB4B20F600B6DE04E991A9C2BE73279E317D4D82F237B150C5F3F15'
-    $source = Get-VerifiedArchive 'WinDivert-source.zip' 'https://codeload.github.com/basil00/WinDivert/zip/refs/tags/v2.2.2' '65EC79C9E6AFA99F648A3F4D1F6DB794640B40D0B65BD438770EA503EE14ECB7'
+    $pin = Get-Content -LiteralPath 'installer\windivert.json' -Raw | ConvertFrom-Json
+    $divertVersion = $pin.version
+    if ($divertVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid WinDivert version' }
+    $binaryName = "WinDivert-$divertVersion-A.zip"
+    $sourceName = "WinDivert-$divertVersion-source.zip"
+    $divert = Get-VerifiedArchive $binaryName "https://github.com/basil00/WinDivert/releases/download/v$divertVersion/$binaryName" $pin.binarySha256
+    $source = Get-VerifiedArchive $sourceName "https://codeload.github.com/basil00/WinDivert/zip/refs/tags/v$divertVersion" $pin.sourceSha256
     Expand-Archive -LiteralPath $divert -DestinationPath 'target\vendor' -Force
-    $vendor = 'target\vendor\WinDivert-2.2.2-A'
+    $vendor = "target\vendor\WinDivert-$divertVersion-A"
+    if ((Get-Content -LiteralPath "$vendor\VERSION" -Raw).Trim() -ne $divertVersion) { throw 'WinDivert binary version mismatch' }
     $driver = Join-Path $vendor 'x64\WinDivert64.sys'
     Test-BinaryArchitecture $driver
     Test-BinaryArchitecture (Join-Path $vendor 'x64\WinDivert.dll')
     if ((Get-AuthenticodeSignature -FilePath $driver).Status -ne 'Valid') { throw 'WinDivert driver signature is invalid' }
-    Copy-Item -LiteralPath $source -Destination 'target\vendor\WinDivert-source.zip' -Force
     $version = (Get-Content -LiteralPath 'Cargo.toml' | Select-String '^version = "(\d+\.\d+\.\d+)"$').Matches[0].Groups[1].Value
     $wixVersion = '5.0.2'
     $extension = 'WixToolset.BootstrapperApplications.wixext'
@@ -43,6 +48,7 @@ try {
     Invoke-BuildStep '.\target\release\windscp.exe' @('check','sample.toml')
     $null = New-Item -ItemType Directory -Force -Path 'target\installer','dist'
     Copy-Item -LiteralPath 'LICENSE' -Destination 'dist\LICENSE' -Force
+    Copy-Item -LiteralPath $source -Destination "dist\$sourceName" -Force
     $wixDir = Join-Path $PSScriptRoot "target\tools\wix-$wixVersion"
     $wix = Join-Path $wixDir 'wix.exe'
     if (!(Test-Path -LiteralPath $wix)) {
@@ -52,7 +58,7 @@ try {
     if (!(Test-Path -LiteralPath ".wix\extensions\$extension\$wixVersion\wixext5\$extension.dll")) {
         Invoke-BuildStep $wix @('extension','add',"$extension/$wixVersion")
     }
-    Invoke-BuildStep $wix @('build','installer\Product.wxs','-arch',$Architecture,'-d',"Version=$version",'-intermediateFolder','target\installer\product','-pdbtype','none','-o','target\installer\WinDSCP.msi')
+    Invoke-BuildStep $wix @('build','installer\Product.wxs','-arch',$Architecture,'-d',"Version=$version",'-d',"WinDivertDir=$vendor",'-intermediateFolder','target\installer\product','-pdbtype','none','-o','target\installer\WinDSCP.msi')
     Invoke-BuildStep $wix @('build','installer\Bundle.wxs','-arch',$Architecture,'-d',"Version=$version",'-ext',$extension,'-intermediateFolder','target\installer\bundle','-pdbtype','none','-o',$outFile)
     Test-BinaryArchitecture $outFile
     $digest = (Get-FileHash -LiteralPath $outFile -Algorithm SHA256).Hash.ToLowerInvariant()

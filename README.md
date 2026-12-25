@@ -41,4 +41,4 @@ WinDSCP skips service rules when multiple services share a process. It leaves pa
 
 ## License
 
-WinDSCP is [MIT licensed](LICENSE). The installer includes [WinDivert](https://github.com/basil00/WinDivert/releases/tag/v2.2.2) under LGPLv3, along with its license and source code.
+WinDSCP is [MIT licensed](LICENSE). The installer includes WinDivert 2.2.2 and its LGPLv3 license. [Download the WinDivert source (ZIP)](https://codeload.github.com/basil00/WinDivert/zip/refs/tags/v2.2.2) or get the same archive alongside the installer on the release page.

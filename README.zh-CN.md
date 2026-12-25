@@ -41,4 +41,4 @@ WinDSCP 会自动重载 `%ProgramData%\WinDSCP\config.toml`，升级和卸载都
 
 ## 许可证
 
-WinDSCP 采用 [MIT 许可证](LICENSE)。安装包按 LGPLv3 分发 [WinDivert](https://github.com/basil00/WinDivert/releases/tag/v2.2.2)，并附带其许可文本和源代码。
+WinDSCP 采用 [MIT 许可证](LICENSE)。安装包包含 WinDivert 2.2.2 及其 LGPLv3 许可证。可[直接下载 WinDivert 源码（ZIP）](https://codeload.github.com/basil00/WinDivert/zip/refs/tags/v2.2.2)，也可在对应版本的发布页单独下载同一份源码包。

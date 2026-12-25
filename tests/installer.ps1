@@ -65,9 +65,14 @@ try {
     }
     Wait-Snapshot '^running \w+ rules=4 tracked=[0-4]\b'
     Wait-Snapshot '(?m)^WinDivert tcp=\d+ udp=\d+ .*lookup_errors=0 send_errors=0'
-    foreach ($name in 'WinDivert.dll','WinDivert64.sys','WinDivert-LICENSE.txt','WinDivert-source.zip') {
+    foreach ($name in 'WinDivert.dll','WinDivert64.sys','WinDivert-LICENSE.txt') {
         if (!(Test-Path -LiteralPath (Join-Path $program $name) -PathType Leaf)) { throw "Missing $name" }
     }
+    if (Get-ChildItem -LiteralPath $program -Recurse -File -Filter '*.zip') { throw 'Unexpected archive in installation directory' }
+    $pin = Get-Content -LiteralPath (Join-Path $root 'installer\windivert.json') -Raw | ConvertFrom-Json
+    $zip = Join-Path $root "dist\WinDivert-$($pin.version)-source.zip"
+    if ((Get-FileHash -LiteralPath $zip).Hash -ne $pin.sourceSha256) { throw 'WinDivert source checksum mismatch' }
+    Write-Output 'PASS - WinDivert source is a separate release asset'
     if ((Get-AuthenticodeSignature -FilePath (Join-Path $program 'WinDivert64.sys')).Status -ne 'Valid') { throw 'Invalid driver signature' }
     if ([IO.File]::ReadAllText($config) -cne [IO.File]::ReadAllText($defaults)) { throw 'Unexpected first-run rules' }
     $defaultList = @(Invoke-Client list)

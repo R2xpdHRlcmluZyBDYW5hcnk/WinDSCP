@@ -39,6 +39,7 @@ jobs:
           path: |
             dist/*-x64-Setup.exe
             dist/*-x64-Setup.exe.sha256
+            dist/WinDivert-*-source.zip
             dist/LICENSE
           if-no-files-found: error
           retention-days: 3

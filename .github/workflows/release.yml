@@ -65,7 +65,7 @@ jobs:
           name: windscp-x64-Setup
           path: dist
           digest-mismatch: error
-      - name: Verify x64 installer and create a release
+      - name: Verify installer and WinDivert source before publishing
         working-directory: dist
         shell: bash
         env:
@@ -81,6 +81,17 @@ jobs:
           tag="v${BASH_REMATCH[1]}"
           digest=$(sha256sum -- "$exe")
           [[ $(tr -d '\r' < "$exe.sha256") == "${digest%% *}  $exe" ]] || { echo "SHA-256 mismatch"; exit 1; }
+
+          pin=$(gh api "repos/$GITHUB_REPOSITORY/contents/installer/windivert.json?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw+json')
+          version=$(jq -er '.version' <<< "$pin")
+          expected=$(jq -er '.sourceSha256' <<< "$pin")
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $expected =~ ^[0-9a-f]{64}$ ]] || exit 1
+          src="WinDivert-$version-source.zip"
+          sources=(WinDivert-*-source.zip)
+          [[ ${#sources[@]} == 1 && -s $src ]] || { echo "Expected exactly one $src"; exit 1; }
+          echo "$expected  $src" | sha256sum --check -
+          actual=$(unzip -p "$src" "WinDivert-$version/VERSION" | tr -d '\r\n')
+          [[ $actual == "$version" ]] || { echo "WinDivert version mismatch"; exit 1; }
 
           options=(--repo "$GITHUB_REPOSITORY" --title "WinDSCP $tag" --target "$GITHUB_SHA")
           if [[ $GITHUB_EVENT_NAME == push ]]; then
@@ -99,4 +110,6 @@ jobs:
             echo "A release or draft already exists for $tag. Check Releases before retrying."
             exit 1
           fi
-          gh release create "$tag" "${options[@]}" --generate-notes "$exe" "$exe.sha256" LICENSE
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag/$src"
+          notice="The installer includes WinDivert $version under LGPLv3. [Download the corresponding WinDivert source (ZIP)]($url)."
+          gh release create "$tag" "${options[@]}" --generate-notes --notes "$notice" "$exe" "$exe.sha256" "$src" LICENSE

@@ -22,16 +22,13 @@
           <File Source="sample.toml" KeyPath="yes" />
         </Component>
         <Component Id="DivertLibrary" Guid="*" Bitness="always64">
-          <File Source="target\vendor\WinDivert-2.2.2-A\x64\WinDivert.dll" KeyPath="yes" />
+          <File Source="$(var.WinDivertDir)\x64\WinDivert.dll" KeyPath="yes" />
         </Component>
         <Component Id="DivertDriver" Guid="*" Bitness="always64">
-          <File Source="target\vendor\WinDivert-2.2.2-A\x64\WinDivert64.sys" KeyPath="yes" />
+          <File Source="$(var.WinDivertDir)\x64\WinDivert64.sys" KeyPath="yes" />
         </Component>
         <Component Id="DivertLicense" Guid="*" Bitness="always64">
-          <File Source="target\vendor\WinDivert-2.2.2-A\LICENSE" Name="WinDivert-LICENSE.txt" KeyPath="yes" />
-        </Component>
-        <Component Id="DivertSource" Guid="*" Bitness="always64">
-          <File Source="target\vendor\WinDivert-source.zip" KeyPath="yes" />
+          <File Source="$(var.WinDivertDir)\LICENSE" Name="WinDivert-LICENSE.txt" KeyPath="yes" />
         </Component>
       </Directory>
     </StandardDirectory>
@@ -42,7 +39,6 @@
       <ComponentRef Id="DivertLibrary" />
       <ComponentRef Id="DivertDriver" />
       <ComponentRef Id="DivertLicense" />
-      <ComponentRef Id="DivertSource" />
     </Feature>
   </Package>
 </Wix>
