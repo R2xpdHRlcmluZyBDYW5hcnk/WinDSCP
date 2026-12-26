@@ -2,11 +2,11 @@
 
 [English](README.md) · 简体中文
 
-WinDSCP 按可执行文件、Windows 服务或应用包为出站 TCP 和 UDP 数据包设置 DSCP 值（0–63），支持 IPv4 和 IPv6。路由器或网络策略决定如何处理这些标记。
+WinDSCP 按可执行文件、Windows 服务或应用包为出站 IP 数据包设置 DSCP 值（0–63），支持 IPv4 和 IPv6。路由器或网络策略决定如何处理这些标记。
 
 ## 安装
 
-在 Windows 10 或 11 x64 上，下载[最新版安装包](https://github.com/R2xpdHRlcmluZyBDYW5hcnk/WinDSCP/releases/latest)。安装包本身未签名，内含已签名的 WinDivert 驱动。请先核对下载页提供的 SHA-256 校验值，再以管理员身份运行安装包。
+在 Windows 10 或 11 x64 上，下载[最新版安装包](https://github.com/R2xpdHRlcmluZyBDYW5hcnk/WinDSCP/releases/latest)。NSIS 安装包本身未签名，内含已签名的 WinDivert 驱动。请先核对下载页提供的 SHA-256 校验值，再以管理员身份运行安装包。
 
 WinDSCP 服务会自动启动。打开新终端，查看已配置的规则和当前匹配的进程。
 
@@ -50,7 +50,9 @@ windscp set exe example.exe 4 --include-children=false
 
 `windscp status` 用 `MATCHED` 标出命中规则的进程，`changed` 显示所有进程累计改写的包数。要确认某条连接的实际 DSCP 值，可在网卡上抓包检查。
 
-多个服务共用同一进程时，WinDSCP 会跳过对应的服务规则。数据包归属有冲突时保留原标记。回环流量、IP 分片、ICMP、ESP 和 AH 不在处理范围内。
+只标记本机发出的数据包，包括应用发给对方的回复。入站包保留原标记。WinDSCP 跳过回环流量、IP 分片以及多个服务共用同一进程时的服务规则。
+
+TCP 和 UDP 通过 Windows 套接字表识别归属。对 ICMP、ICMPv6 和其他 IP 协议，WinDSCP 根据新观察到的 WinDivert 流事件识别进程。原始套接字可以提供进程信息，但 Windows 可能将 `ping.exe` 的请求归给系统（PID 4），隧道也可能隐藏原始应用。无法识别、归属冲突或仅能归到系统时保留原标记。`icmp`、`icmpv6` 和 `other_ip` 分别统计匹配包数。
 
 ## 许可证
 

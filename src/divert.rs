@@ -2,12 +2,12 @@
 use crate::{
     config::{Config, Kind},
     family::Family,
-    mark,
+    flows, mark,
     owners::Owners,
     packet, win,
     win::Process,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use std::{
     collections::{HashMap, HashSet},
     ffi::{CStr, c_void},
@@ -86,7 +86,7 @@ struct Driver {
     close: Close,
 }
 impl Driver {
-    fn open() -> Result<Self> {
+    fn open(filter: &CStr, layer: i32, flags: u64) -> Result<Self> {
         let path = std::env::current_exe()?.with_file_name("WinDivert.dll");
         let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         // Only load the side-by-side DLL from the administrator-owned install directory.
@@ -108,8 +108,7 @@ impl Driver {
             let shutdown = std::mem::transmute::<Proc, Shutdown>(lib.proc(c"WinDivertShutdown")?);
             let close = std::mem::transmute::<Proc, Close>(lib.proc(c"WinDivertClose")?);
             let set = std::mem::transmute::<Proc, SetParam>(lib.proc(c"WinDivertSetParam")?);
-            let filter = c"outbound and !loopback and !impostor and (tcp or udp)";
-            let handle = open(filter.as_ptr().cast(), 0, -611, 0);
+            let handle = open(filter.as_ptr().cast(), layer, -611, flags);
             if handle == -1 {
                 return Err(io::Error::last_os_error()).context("WinDivertOpen");
             }
@@ -174,70 +173,213 @@ impl Routes {
 struct Stats {
     tcp: AtomicU64,
     udp: AtomicU64,
+    icmp: AtomicU64,
+    icmpv6: AtomicU64,
+    other: AtomicU64,
+    unknown: AtomicU64,
     changed: AtomicU64,
     ambiguous: AtomicU64,
     lookup_errors: AtomicU64,
     send_errors: AtomicU64,
 }
 type Shared = Arc<RwLock<Arc<Routes>>>;
+type Tracking = Arc<RwLock<flows::Flows>>;
+
+struct Task {
+    driver: Arc<Driver>,
+    handle: Option<JoinHandle<io::Result<()>>>,
+}
+
+impl Task {
+    fn start(
+        name: &str,
+        driver: Driver,
+        body: impl FnOnce(Arc<Driver>) -> io::Result<()> + Send + 'static,
+    ) -> Result<Self> {
+        let driver = Arc::new(driver);
+        let d = driver.clone();
+        let handle = thread::Builder::new().name(name.into()).spawn(move || {
+            let _guard = StopReceive(d.clone());
+            body(d)
+        })?;
+        Ok(Self {
+            driver,
+            handle: Some(handle),
+        })
+    }
+
+    fn finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(|h| h.is_finished())
+    }
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        unsafe {
+            (self.driver.shutdown)(self.driver.handle, 1);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct Raw {
+    network: Task,
+    flow: Task,
+    tracking: Tracking,
+}
+
+impl Raw {
+    fn start(routes: Shared, stats: Arc<Stats>) -> Result<Self> {
+        let tracking = Tracking::default();
+        let index = tracking.clone();
+        // FLOW is observational only. Include inbound flows so an application
+        // can answer a peer. Only the outbound NETWORK handle can edit packets.
+        let flow = Task::start(
+            "windscp-flows",
+            Driver::open(c"!tcp and !udp and !loopback", 2, 1 | 4)?,
+            move |d| events(d, index),
+        )?;
+        let index = tracking.clone();
+        let network = Task::start(
+            "windscp-raw",
+            Driver::open(
+                c"outbound and !loopback and !impostor and !tcp and !udp and !fragment",
+                0,
+                0,
+            )?,
+            move |d| run(d, routes, stats, Some(index)),
+        )?;
+        Ok(Self {
+            network,
+            flow,
+            tracking,
+        })
+    }
+}
+
+fn events(driver: Arc<Driver>, tracking: Tracking) -> io::Result<()> {
+    let mut addr = Addr([0; 80]);
+    loop {
+        let mut n = size_of::<Addr>() as u32;
+        let ok = unsafe {
+            (driver.recv)(
+                driver.handle,
+                null_mut(),
+                0,
+                null_mut(),
+                0,
+                &mut addr,
+                &mut n,
+                null_mut(),
+            )
+        };
+        if ok == 0 || n as usize != size_of::<Addr>() {
+            let err = io::Error::last_os_error();
+            tracking.write().unwrap_or_else(|e| e.into_inner()).disabled = true;
+            return Err(err);
+        }
+        if let Some(e) = flows::decode(&addr.0) {
+            let birth = if e.established && e.pid > 4 {
+                Process::inspect(e.pid, Vec::new(), false)
+                    .ok()
+                    .map(|p| p.created)
+            } else {
+                None
+            };
+            tracking
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(e, birth);
+        }
+    }
+}
 
 pub struct Worker {
     routes: Shared,
     stats: Arc<Stats>,
-    driver: Arc<Driver>,
-    worker: Option<JoinHandle<io::Result<()>>>,
+    packets: Task,
+    raw: Result<Raw>,
+    retry: Instant,
 }
 
 impl Worker {
     pub fn start(first: Routes) -> Result<Self> {
-        let driver = Arc::new(Driver::open()?);
         let routes = Arc::new(RwLock::new(Arc::new(first)));
         let stats = Arc::new(Stats::default());
-        let (d, r, s) = (driver.clone(), routes.clone(), stats.clone());
-        let worker = thread::Builder::new()
-            .name("windscp-packets".into())
-            .spawn(move || run(d, r, s))?;
+        let (r, s) = (routes.clone(), stats.clone());
+        let packets = Task::start(
+            "windscp-packets",
+            Driver::open(
+                c"outbound and !loopback and !impostor and (tcp or udp)",
+                0,
+                0,
+            )?,
+            move |d| run(d, r, s, None),
+        )?;
+        let raw = Raw::start(routes.clone(), stats.clone());
         Ok(Self {
             routes,
             stats,
-            driver,
-            worker: Some(worker),
+            packets,
+            raw,
+            retry: Instant::now(),
         })
     }
+
     pub fn update(&mut self, next: Routes) -> Result<()> {
-        if self.worker.as_ref().is_some_and(|h| h.is_finished()) {
-            let result = self.worker.take().unwrap().join();
+        if self.packets.finished() {
+            let result = self.packets.handle.take().unwrap().join();
             if let Ok(Err(e)) = result {
                 return Err(e).context("WinDivert worker");
             }
             anyhow::bail!("WinDivert worker exited");
         }
-        ensure!(self.worker.is_some(), "WinDivert stopped");
         *self.routes.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+        if let Ok(raw) = &self.raw
+            && (raw.network.finished()
+                || raw.flow.finished()
+                || raw
+                    .tracking
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .disabled)
+        {
+            self.raw = Err(anyhow::anyhow!("raw flow tracking stopped"));
+            self.retry = Instant::now();
+        }
+        if self.raw.is_err() && self.retry.elapsed() >= Duration::from_secs(5) {
+            self.raw = Raw::start(self.routes.clone(), self.stats.clone());
+            self.retry = Instant::now();
+        }
         Ok(())
     }
+
     pub fn status(&self) -> String {
         let s = &self.stats;
-        format!(
-            "WinDivert tcp={} udp={} changed={} ambiguous={} lookup_errors={} send_errors={}",
+        let mut status = format!(
+            "WinDivert tcp={} udp={} changed={} ambiguous={} lookup_errors={} send_errors={} icmp={} icmpv6={} other_ip={} raw_unknown={}",
             s.tcp.load(Relaxed),
             s.udp.load(Relaxed),
             s.changed.load(Relaxed),
             s.ambiguous.load(Relaxed),
             s.lookup_errors.load(Relaxed),
-            s.send_errors.load(Relaxed)
-        )
+            s.send_errors.load(Relaxed),
+            s.icmp.load(Relaxed),
+            s.icmpv6.load(Relaxed),
+            s.other.load(Relaxed),
+            s.unknown.load(Relaxed)
+        );
+        if let Err(e) = &self.raw {
+            status.push_str(&format!("\nERROR raw IP unavailable: {e:#}"));
+        }
+        status
     }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
         *self.routes.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(Routes::default());
-        unsafe {
-            (self.driver.shutdown)(self.driver.handle, 1);
-        }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -252,8 +394,12 @@ impl Drop for StopReceive {
     }
 }
 
-fn run(driver: Arc<Driver>, shared: Shared, stats: Arc<Stats>) -> io::Result<()> {
-    let _guard = StopReceive(driver.clone());
+fn run(
+    driver: Arc<Driver>,
+    shared: Shared,
+    stats: Arc<Stats>,
+    tracking: Option<Tracking>,
+) -> io::Result<()> {
     let mut data = vec![0u8; 1024 * 1024];
     let mut addresses = [Addr([0; 80]); 128];
     let mut owners = Owners::default();
@@ -296,7 +442,12 @@ fn run(driver: Arc<Driver>, shared: Shared, stats: Arc<Stats>) -> io::Result<()>
         }
         owners.begin_batch();
         let mut rest = &mut data[..bytes as usize];
-        for _ in 0..(n as usize / size_of::<Addr>()) {
+        // FLOW notifications and packets arrive on separate queues. Give the
+        // observer a bounded head start on the dedicated raw packet worker.
+        if tracking.is_some() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        for addr in &addresses[..n as usize / size_of::<Addr>()] {
             let Some(len) = packet::length(rest) else {
                 break;
             };
@@ -305,15 +456,34 @@ fn run(driver: Arc<Driver>, shared: Shared, stats: Arc<Stats>) -> io::Result<()>
             if routes.config.is_none() {
                 continue;
             }
-            let Some(tuple) = packet::parse(b) else {
-                continue;
-            };
-            let pid = match owners.lookup(tuple) {
-                Ok(id) => id,
-                Err(_) => {
-                    stats.lookup_errors.fetch_add(1, Relaxed);
+            let (pid, birth, counter) = if let Some(index) = &tracking {
+                let Some(key) = packet::raw(b) else { continue };
+                let (pid, born) = index
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .lookup(key, flows::timestamp(&addr.0));
+                if pid == 0 {
+                    stats.unknown.fetch_add(1, Relaxed);
                     continue;
                 }
+                let counter = match key.protocol {
+                    1 => &stats.icmp,
+                    58 => &stats.icmpv6,
+                    _ => &stats.other,
+                };
+                (pid, Some(born), counter)
+            } else {
+                let Some(tuple) = packet::parse(b) else {
+                    continue;
+                };
+                let pid = match owners.lookup(tuple) {
+                    Ok(id) => id,
+                    Err(_) => {
+                        stats.lookup_errors.fetch_add(1, Relaxed);
+                        continue;
+                    }
+                };
+                (pid, None, if tuple.tcp { &stats.tcp } else { &stats.udp })
             };
             if pid == u32::MAX {
                 stats.ambiguous.fetch_add(1, Relaxed);
@@ -331,15 +501,14 @@ fn run(driver: Arc<Driver>, shared: Shared, stats: Arc<Stats>) -> io::Result<()>
                     .as_ref()
             };
             let Some(t) = target else { continue };
+            if birth.is_some_and(|born| born != t.process.created) {
+                continue;
+            }
             let value = mark::decision(pid, t.process.pid, t.process.live(), t.dscp);
             if value >= 64 {
                 continue;
             }
-            if tuple.tcp {
-                stats.tcp.fetch_add(1, Relaxed);
-            } else {
-                stats.udp.fetch_add(1, Relaxed);
-            }
+            counter.fetch_add(1, Relaxed);
             if packet::rewrite(b, value) {
                 stats.changed.fetch_add(1, Relaxed);
             }

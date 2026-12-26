@@ -2,11 +2,11 @@
 
 English · [简体中文](README.zh-CN.md)
 
-WinDSCP sets the DSCP value (0–63) on outgoing TCP and UDP packets by executable, Windows service, or packaged app. It supports IPv4 and IPv6. Your network decides how to treat marked traffic.
+WinDSCP sets the DSCP value (0–63) on outgoing IP packets by executable, Windows service, or packaged app. It supports IPv4 and IPv6. Your network decides how to treat marked traffic.
 
 ## Install
 
-Download the [latest x64 installer](https://github.com/R2xpdHRlcmluZyBDYW5hcnk/WinDSCP/releases/latest) for Windows 10 or 11. The installer is unsigned and includes a signed WinDivert driver. Check the installer against the published SHA-256 checksum before running it as administrator.
+Download the [latest x64 installer](https://github.com/R2xpdHRlcmluZyBDYW5hcnk/WinDSCP/releases/latest) for Windows 10 or 11. The unsigned NSIS installer includes a signed WinDivert driver. Check the installer against the published SHA-256 checksum before running it as administrator.
 
 The WinDSCP service starts automatically. Open a new terminal to see the configured rules and matching processes.
 
@@ -50,7 +50,9 @@ A process uses its own matching rule first, even for DSCP 0. Otherwise it inheri
 
 `windscp status` shows `MATCHED` for processes that match a rule. `changed` shows the total number of packets rewritten across all processes. Use a packet capture to confirm the DSCP value for a specific connection.
 
-WinDSCP skips service rules when multiple services share a process. It leaves packets unchanged when ownership is ambiguous and skips loopback traffic, IP fragments, ICMP, ESP, and AH.
+Only outbound packets, including replies sent by the application, are eligible. Incoming packets keep their original markings. WinDSCP skips loopback traffic, fragments, and service rules on shared hosts.
+
+TCP and UDP use Windows socket tables. For ICMP, ICMPv6, and other IP protocols, WinDSCP uses newly observed WinDivert flows. A raw socket can identify its owner. Windows can attribute requests from `ping.exe` to System (PID 4), and a tunnel can hide the original application. Missing, conflicting, or system-only ownership leaves the packet unchanged. The `icmp`, `icmpv6`, and `other_ip` counters show matches.
 
 ## License
 

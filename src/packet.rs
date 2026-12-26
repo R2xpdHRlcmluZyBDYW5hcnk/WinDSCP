@@ -24,7 +24,7 @@ pub fn length(b: &[u8]) -> Option<usize> {
     (n >= min && n <= b.len()).then_some(n)
 }
 
-pub fn parse(b: &[u8]) -> Option<Tuple> {
+fn header(b: &[u8]) -> Option<(IpAddr, IpAddr, u8, usize)> {
     if length(b)? != b.len() {
         return None;
     }
@@ -51,6 +51,14 @@ pub fn parse(b: &[u8]) -> Option<Tuple> {
         protocol = *b.get(off)?;
         off += (*b.get(off + 1)? as usize + 1) * 8;
     }
+    if off > b.len() || local.is_unspecified() || local.is_loopback() || remote.is_loopback() {
+        return None;
+    }
+    Some((local, remote, protocol, off))
+}
+
+pub fn parse(b: &[u8]) -> Option<Tuple> {
+    let (local, remote, protocol, off) = header(b)?;
     match protocol {
         6 if b.len() >= off + 20
             && b[off + 12] >> 4 >= 5
@@ -59,7 +67,7 @@ pub fn parse(b: &[u8]) -> Option<Tuple> {
         _ => return None,
     }
     let source = word(b, off)?;
-    if source == 0 || local.is_unspecified() || local.is_loopback() || remote.is_loopback() {
+    if source == 0 {
         return None;
     }
     Some(Tuple {
@@ -68,6 +76,49 @@ pub fn parse(b: &[u8]) -> Option<Tuple> {
         source,
         dest: word(b, off + 2)?,
         tcp: protocol == 6,
+    })
+}
+
+// WinDivert exposes ICMP type/code in the port fields of FLOW events.
+// No port or Echo identifier is available for disambiguating raw sockets.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct RawKey {
+    pub local: IpAddr,
+    pub remote: IpAddr,
+    pub protocol: u8,
+    pub kind: u8,
+    pub code: u8,
+}
+
+pub fn raw(b: &[u8]) -> Option<RawKey> {
+    let (local, remote, protocol, off) = header(b)?;
+    let data = b.get(off..)?;
+    if data.is_empty() || remote.is_unspecified() {
+        return None;
+    }
+    let (kind, code) = match protocol {
+        // These are transport, fragment or IPv6 extension headers, not raw payloads.
+        0 | 6 | 17 | 43 | 44 | 59 | 60 => return None,
+        1 | 58 => {
+            if local.is_ipv6() != (protocol == 58) || data.len() < 8 {
+                return None;
+            }
+            // Error messages and IPv6 neighbor discovery lack application ownership.
+            if (protocol == 1 && matches!(data[0], 3 | 4 | 5 | 11 | 12))
+                || (protocol == 58 && matches!(data[0], 0..=127 | 130..=137 | 143))
+            {
+                return None;
+            }
+            (data[0], data[1])
+        }
+        _ => (0, 0),
+    };
+    Some(RawKey {
+        local,
+        remote,
+        protocol,
+        kind,
+        code,
     })
 }
 
@@ -84,7 +135,7 @@ fn checksum(header: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-// Called only after parse(). Changing DSCP does not change transport checksums.
+// Called only after parse() or raw(). Changing DSCP does not change transport checksums.
 pub fn rewrite(packet: &mut [u8], dscp: u8) -> bool {
     let Some(original) = word(packet, 0) else {
         return false;
@@ -178,5 +229,89 @@ mod tests {
         b[20] = 1;
         b[32] = 0x50;
         assert!(parse(&b).is_none());
+    }
+
+    #[test]
+    fn raw_protocols_only_change_the_ip_header() {
+        for six in [false, true] {
+            for proto in [if six { 58 } else { 1 }, 47, 50, 51, 253, 254] {
+                let mut b = [0u8; 80];
+                let off = if six {
+                    b[0] = 0x60;
+                    b[1] = 0xd7;
+                    b[5] = 40;
+                    b[6] = 60;
+                    b[8] = 0x20;
+                    b[24] = 0x20;
+                    b[39] = 1;
+                    b[40] = proto;
+                    48
+                } else {
+                    b[0] = 0x46;
+                    b[1] = 3;
+                    b[3] = 80;
+                    b[9] = proto;
+                    b[12] = 192;
+                    b[16] = 198;
+                    let c = checksum(&b[..24]);
+                    b[10..12].copy_from_slice(&c.to_be_bytes());
+                    24
+                };
+                b[off] = if six { 128 } else { 8 };
+                b[off + 4..].fill(0xa7);
+                let key = raw(&b).unwrap();
+                assert_eq!(key.protocol, proto);
+                assert_eq!(key.kind, if matches!(proto, 1 | 58) { b[off] } else { 0 });
+                assert!(parse(&b).is_none());
+                for dscp in 0..64 {
+                    let mut p = b;
+                    rewrite(&mut p, dscp);
+                    assert_eq!(raw(&p), Some(key));
+                    if six {
+                        assert_eq!((word(&p, 0).unwrap() >> 6) & 63, dscp as u16);
+                        assert_eq!(p[1] & 63, b[1] & 63);
+                        assert_eq!(&p[2..], &b[2..]);
+                    } else {
+                        assert_eq!(p[1], (dscp << 2) | 3);
+                        assert_eq!(checksum(&p[..off]), 0);
+                        assert_eq!(&p[2..10], &b[2..10]);
+                        assert_eq!(&p[12..], &b[12..]);
+                    }
+                }
+                for i in 0..b.len() {
+                    assert!(raw(&b[..i]).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn never_use_raw_tracking_as_transport_fallback() {
+        let mut b = [0u8; 64];
+        b[0] = 0x60;
+        b[5] = 24;
+        b[8] = 0x20;
+        b[24] = 0x20;
+        b[39] = 1;
+        for proto in [1, 6, 17, 44, 59] {
+            b[6] = proto;
+            assert!(raw(&b).is_none());
+        }
+        b[6] = 58;
+        for kind in [1, 2, 3, 4, 135, 136] {
+            b[40] = kind;
+            assert!(raw(&b).is_none());
+        }
+        b[40] = 129;
+        assert_eq!(raw(&b).unwrap().kind, 129);
+        b[0] = 0x45;
+        b[3] = 64;
+        b[6] = 0x20;
+        b[9] = 1;
+        b[12] = 192;
+        b[16] = 198;
+        assert!(raw(&b).is_none());
+        b[6] = 0;
+        assert_eq!(raw(&b).unwrap().kind, 0);
     }
 }

@@ -17,7 +17,7 @@ function Test-BinaryArchitecture([string]$Path) {
     $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
     $expected = 0x8664
     if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or $machine -ne $expected) {
-        throw "Expected a native $Architecture PE file at $Path. Check the Rust host toolchain and WiX architecture."
+        throw "Expected a native $Architecture PE file at $Path. Check the Rust host toolchain and payload architecture."
     }
 }
 Push-Location -LiteralPath $PSScriptRoot
@@ -39,7 +39,8 @@ try {
     if ((Get-AuthenticodeSignature -FilePath $driver).Status -ne 'Valid') { throw 'WinDivert driver signature is invalid' }
     $version = (Get-Content -LiteralPath 'Cargo.toml' | Select-String '^version = "(\d+\.\d+\.\d+)"$').Matches[0].Groups[1].Value
     $wixVersion = '5.0.2'
-    $extension = 'WixToolset.BootstrapperApplications.wixext'
+    $nsisVersion = '3.12'
+    $nsisHash = '3BC2B06253A7E4957111BE152AC6A536E0C7478A706E19DA814038DB5D706495'
     $Architecture = $Architecture.ToLowerInvariant()
     $outFile = "dist\windscp-$version-$Architecture-Setup.exe"
     Invoke-BuildStep cargo @('build','--locked','--release')
@@ -55,12 +56,19 @@ try {
         Invoke-BuildStep dotnet @('tool','install','wix','--version',$wixVersion,'--tool-path',$wixDir)
     }
     $env:DOTNET_ROLL_FORWARD='Major'
-    if (!(Test-Path -LiteralPath ".wix\extensions\$extension\$wixVersion\wixext5\$extension.dll")) {
-        Invoke-BuildStep $wix @('extension','add',"$extension/$wixVersion")
-    }
     Invoke-BuildStep $wix @('build','installer\Product.wxs','-arch',$Architecture,'-d',"Version=$version",'-d',"WinDivertDir=$vendor",'-intermediateFolder','target\installer\product','-pdbtype','none','-o','target\installer\WinDSCP.msi')
-    Invoke-BuildStep $wix @('build','installer\Bundle.wxs','-arch',$Architecture,'-d',"Version=$version",'-ext',$extension,'-intermediateFolder','target\installer\bundle','-pdbtype','none','-o',$outFile)
-    Test-BinaryArchitecture $outFile
+    # Use the pinned compiler locally. The NSIS stub runs under WOW64, the MSI payload is native x64.
+    $archiveName = "nsis-$nsisVersion-setup.exe"
+    $mirrorPath = "project/nsis/NSIS%203/$nsisVersion/$archiveName"
+    $archive = Get-VerifiedArchive $archiveName "https://sourceforge.net/projects/nsis/files/NSIS%203/$nsisVersion/$archiveName/download" $nsisHash -Mirrors @(
+        "https://downloads.sourceforge.net/$mirrorPath",
+        "https://master.dl.sourceforge.net/$($mirrorPath)?viasf=1"
+    )
+    $nsis = Join-Path $PSScriptRoot "target\tools\nsis-$nsisVersion"
+    Invoke-BuildStep '7z.exe' @('x', $archive, "-o$nsis", '-y', '-bso0')
+    Invoke-BuildStep (Join-Path $nsis 'makensis.exe') @('/V2','/WX',"/DVERSION=$version",'/DARCH=x64', 'installer\setup.nsi')
+    $bytes = [IO.File]::ReadAllBytes((Resolve-Path $outFile).Path)
+    if (![Text.Encoding]::ASCII.GetString($bytes).Contains('NullsoftInst')) { throw 'Missing NSIS header' }
     $digest = (Get-FileHash -LiteralPath $outFile -Algorithm SHA256).Hash.ToLowerInvariant()
     "$digest  $([IO.Path]::GetFileName($outFile))" | Set-Content -LiteralPath "$outFile.sha256" -Encoding ascii
     Get-Item -LiteralPath $outFile

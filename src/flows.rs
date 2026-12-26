@@ -1,0 +1,265 @@
+//! WinDivert FLOW metadata for protocols without an IP Helper owner table.
+use crate::{mark, packet::RawKey};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv6Addr},
+    time::{Duration, Instant},
+};
+
+const LIMIT: usize = 4096;
+const HISTORY: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+pub struct Event {
+    key: RawKey,
+    endpoint: u64,
+    pub pid: u32,
+    pub established: bool,
+    tick: u64,
+}
+
+pub fn timestamp(addr: &[u8; 80]) -> u64 {
+    u64::from_le_bytes(addr[..8].try_into().unwrap())
+}
+
+// WINDIVERT_ADDRESS 2.2. The address union begins at offset 16. IP words
+// are in host order, including IPv4-mapped IPv6 addresses.
+pub fn decode(addr: &[u8; 80]) -> Option<Event> {
+    let ip = |offset| {
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&addr[offset..offset + 16]);
+        bytes.reverse();
+        IpAddr::V6(Ipv6Addr::from(bytes)).to_canonical()
+    };
+    let protocol = addr[72];
+    if addr[8] != 2 || !matches!(addr[9], 1 | 2) || matches!(protocol, 6 | 17) {
+        return None;
+    }
+    let (kind, code) = if matches!(protocol, 1 | 58) {
+        // An inbound echo request must not authorize an outbound request.
+        if addr[10] & 2 == 0 || addr[69] != 0 || addr[71] != 0 {
+            return None;
+        }
+        (addr[68], addr[70])
+    } else {
+        (0, 0)
+    };
+    let key = RawKey {
+        local: ip(36),
+        remote: ip(52),
+        protocol,
+        kind,
+        code,
+    };
+    if key.local.is_unspecified() || key.remote.is_unspecified() {
+        return None;
+    }
+    Some(Event {
+        key,
+        endpoint: u64::from_le_bytes(addr[16..24].try_into().unwrap()),
+        pid: u32::from_le_bytes(addr[32..36].try_into().unwrap()),
+        established: addr[9] == 1,
+        tick: timestamp(addr),
+    })
+}
+
+struct Lease {
+    event: Event,
+    birth: Option<u64>,
+    end: u64,
+    updated: Instant,
+}
+
+#[derive(Default)]
+pub struct Flows {
+    table: HashMap<RawKey, Vec<Lease>>,
+    count: usize,
+    sweep: Option<Instant>,
+    pub disabled: bool,
+}
+
+impl Flows {
+    pub fn record(&mut self, e: Event, birth: Option<u64>) {
+        if self.disabled {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .sweep
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
+        {
+            self.sweep = Some(now);
+            self.table.retain(|_, rows| {
+                rows.retain(|r| {
+                    let keep = r.end == 0 || now.duration_since(r.updated) <= HISTORY;
+                    if !keep {
+                        self.count -= 1;
+                    }
+                    keep
+                });
+                !rows.is_empty()
+            });
+        }
+        if e.established {
+            // Never evict a live conflicting endpoint to make a match look unique.
+            if self.count >= LIMIT {
+                self.disabled = true;
+                return;
+            }
+            self.table.entry(e.key).or_default().push(Lease {
+                event: e,
+                birth,
+                end: 0,
+                updated: now,
+            });
+            self.count += 1;
+        } else if let Some(rows) = self.table.get_mut(&e.key)
+            && let Some(r) = rows.iter_mut().find(|r| {
+                r.event.endpoint == e.endpoint
+                    && r.event.pid == e.pid
+                    && r.end == 0
+                    && r.event.tick <= e.tick
+            })
+        {
+            r.end = e.tick;
+            r.updated = now;
+        }
+    }
+
+    // Return both PID and creation time. A reused PID is not the same owner.
+    pub fn lookup(&self, key: RawKey, tick: u64) -> (u32, u64) {
+        if self.disabled {
+            return (u32::MAX, 0);
+        }
+        let mut pid = 0;
+        let mut birth = 0;
+        for r in self.table.get(&key).into_iter().flatten() {
+            let candidate =
+                mark::flow_owner(r.event.pid, r.birth.is_some(), r.event.tick, r.end, tick);
+            if candidate == 0 {
+                continue;
+            }
+            let born = r.birth.unwrap_or_default();
+            if birth != 0 && birth != born {
+                return (u32::MAX, 0);
+            }
+            pid = mark::merge(pid, candidate);
+            birth = born;
+        }
+        (pid, birth)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event() -> Event {
+        let mut a = [0u8; 80];
+        a[0] = 10;
+        a[8] = 2;
+        a[9] = 1;
+        a[10] = 2;
+        a[16] = 42;
+        a[32] = 80;
+        a[36..44].copy_from_slice(&[4, 2, 0, 192, 255, 255, 0, 0]);
+        a[52..60].copy_from_slice(&[5, 2, 0, 192, 255, 255, 0, 0]);
+        a[68] = 8;
+        a[72] = 1;
+        decode(&a).unwrap()
+    }
+
+    #[test]
+    fn match_requires_exact_addresses_protocol_and_icmp_fields() {
+        let e = event();
+        let mut index = Flows::default();
+        index.record(e, Some(123));
+        assert_eq!(e.key.local, "192.0.2.4".parse::<IpAddr>().unwrap());
+        assert_eq!(e.key.remote, "192.0.2.5".parse::<IpAddr>().unwrap());
+        assert_eq!(index.lookup(e.key, 9), (0, 0));
+        assert_eq!(index.lookup(e.key, 10), (80, 123));
+        for k in [
+            RawKey {
+                remote: e.key.local,
+                ..e.key
+            },
+            RawKey {
+                local: e.key.remote,
+                ..e.key
+            },
+            RawKey {
+                protocol: 253,
+                ..e.key
+            },
+            RawKey { kind: 0, ..e.key },
+            RawKey { code: 1, ..e.key },
+        ] {
+            assert_eq!(index.lookup(k, 11), (0, 0));
+        }
+    }
+
+    #[test]
+    fn overlapping_lifetimes_veto_only_their_common_interval() {
+        let e = event();
+        for (pid, birth) in [
+            (81, Some(200)),
+            (80, Some(201)),
+            (80, None),
+            (4, None),
+            (0, None),
+        ] {
+            let mut index = Flows::default();
+            index.record(e, Some(123));
+            let peer = Event {
+                pid,
+                tick: 20,
+                endpoint: 88,
+                ..e
+            };
+            index.record(peer, birth);
+            index.record(
+                Event {
+                    established: false,
+                    tick: 30,
+                    ..peer
+                },
+                None,
+            );
+            assert_eq!(index.lookup(e.key, 19), (80, 123));
+            for time in [20, 25, 30] {
+                assert_eq!(index.lookup(e.key, time).0, u32::MAX);
+            }
+            assert_eq!(index.lookup(e.key, 31), (80, 123));
+            index.record(
+                Event {
+                    established: false,
+                    tick: 35,
+                    ..e
+                },
+                None,
+            );
+            assert_eq!(index.lookup(e.key, 36), (0, 0));
+        }
+    }
+
+    #[test]
+    fn duplicate_flows_and_capacity_pressure() {
+        let mut index = Flows::default();
+        let e = event();
+        for _ in 0..LIMIT {
+            index.record(e, Some(123));
+        }
+        index.record(
+            Event {
+                established: false,
+                tick: 20,
+                ..e
+            },
+            None,
+        );
+        assert_eq!(index.lookup(e.key, 21), (80, 123));
+        index.record(Event { pid: 99, ..e }, Some(444));
+        assert!(index.disabled);
+        assert_eq!(index.lookup(e.key, 21).0, u32::MAX);
+    }
+}

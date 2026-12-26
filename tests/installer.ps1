@@ -119,6 +119,82 @@ function Test-FamilyRules {
         [IO.Directory]::Delete($dir)
     }
 }
+# The caller has already verified that this is a clean test machine.
+function Test-RawRules {
+    $testPath = (Get-Process -Id $PID).Path
+    Invoke-Client set exe $testPath 12
+    $address = $null
+    $neighbor = $null
+    try {
+        Wait-Snapshot "MATCHED pid=$PID dscp=12 "
+        # Give an IPv4-only hosted runner a disposable, on-link IPv6 destination.
+        $v6 = '2001:db8:16::2'
+        if ($env:GITHUB_ACTIONS -eq 'true') {
+            $iface = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1).InterfaceIndex
+            $address = New-NetIPAddress -InterfaceIndex $iface -AddressFamily IPv6 -IPAddress '2001:db8:16::1' -PrefixLength 64 -PolicyStore ActiveStore
+            $null = New-NetNeighbor -InterfaceIndex $iface -IPAddress $v6 -LinkLayerAddress '02-00-00-00-00-16' -State Permanent -PolicyStore ActiveStore
+            $neighbor = Get-NetNeighbor -InterfaceIndex $iface -IPAddress $v6
+            Start-Sleep -Seconds 3
+        }
+        foreach ($six in $false,$true) {
+            $family = if ($six) { [Net.Sockets.AddressFamily]::InterNetworkV6 } else { [Net.Sockets.AddressFamily]::InterNetwork }
+            $dst = if ($six) { $v6 } else { '192.0.2.123' }
+            $echo = if ($six) { 58 } else { 1 }
+            foreach ($protocol in $echo,253) {
+                $socket = [Net.Sockets.Socket]::new($family, [Net.Sockets.SocketType]::Raw, [Enum]::ToObject([Net.Sockets.ProtocolType], [int]$protocol))
+                try {
+                    $socket.Ttl = 1
+                    $socket.Connect([Net.IPEndPoint]::new([Net.IPAddress]::Parse($dst),0))
+                    $data = [byte[]](8,0,0,0,30,22,0,1)
+                    if ($protocol -eq $echo) {
+                        $pseudo = @()
+                        if ($six) {
+                            $data[0] = 128
+                            $pseudo = $socket.LocalEndPoint.Address.GetAddressBytes() + $socket.RemoteEndPoint.Address.GetAddressBytes() + @(0,0,0,8,0,0,0,58)
+                        }
+                        $bytes = $pseudo + $data
+                        $sum = 0
+                        for ($i=0; $i -lt $bytes.Length; $i+=2) { $sum += 256 * $bytes[$i] + $bytes[$i+1] }
+                        while ($sum -gt 65535) { $sum = ($sum -band 65535) + ($sum -shr 16) }
+                        $data[2] = (65535 - $sum) -shr 8
+                        $data[3] = (65535 - $sum) -band 255
+                    }
+                    for ($i=0; $i -lt 3; $i++) {
+                        if ($socket.Send($data) -ne $data.Length) { throw 'Raw send failed' }
+                        Start-Sleep -Milliseconds 100
+                    }
+                } finally { $socket.Dispose() }
+            }
+        }
+        Wait-Snapshot '(?m)^WinDivert .*changed=[1-9]\d* .*lookup_errors=0 send_errors=0 icmp=3 icmpv6=3 other_ip=6\b'
+        Write-Output 'PASS - outbound ICMP, ICMPv6 and protocol 253 on both IP families'
+    } finally {
+        if ($neighbor) { $neighbor | Remove-NetNeighbor -Confirm:$false }
+        if ($address) { $address | Remove-NetIPAddress -Confirm:$false }
+        Invoke-Client remove exe $testPath
+        Wait-Snapshot '^running \w+ rules=0 tracked=0\b'
+    }
+}
+
+function Test-LegacyUpgrade {
+    $old = Join-Path $folder 'legacy.exe'
+    $url = 'https://github.com/R2xpdHRlcmluZyBDYW5hcnk/WinDSCP/releases/download/v0.1.5/windscp-0.1.5-x64-Setup.exe'
+    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $old
+    if ((Get-FileHash $old).Hash -ne 'bf8642533ff951cd616700503532934712d9bfcb77d321d4ce47f92b914788a9') { throw 'Unexpected legacy installer' }
+    $proc = Start-Process -FilePath $old -ArgumentList '/install /quiet /norestart' -WindowStyle Hidden -PassThru -Wait
+    if ($proc.ExitCode -or (Invoke-Client --version) -ne 'windscp 0.1.5') { throw 'Legacy installation failed' }
+    Invoke-Client set exe WinDSCPUpgradeTest.exe 12 --include-children
+    $saved = (Get-FileHash $config).Hash
+    Invoke-Setup install
+    if ((Invoke-Client --version) -ne "windscp $version" -or !(Test-SystemPath) -or (Get-FileHash $config).Hash -ne $saved) { throw 'Upgrade lost files, PATH or rules' }
+    Wait-Snapshot '^running \w+ rules=5 '
+    $entries = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+        Where-Object { $_.DisplayName -eq 'WinDSCP' -and $_.SystemComponent -ne 1 })
+    if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne $version) { throw 'Stale or missing uninstall entry' }
+    Invoke-Setup uninstall
+    if ((Test-Path $cli) -or (Test-SystemPath) -or (Get-Service WinDSCP -ErrorAction SilentlyContinue) -or (Get-FileHash $config).Hash -ne $saved) { throw 'Upgraded uninstall failed' }
+    Write-Output 'PASS - upgraded from v0.1.5, one uninstall entry, preserved configuration and clean uninstall'
+}
 if ((Get-Service -Name WinDSCP -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $program) -or (Test-Path -LiteralPath $data) -or (Test-SystemPath)) {
     throw 'This smoke test requires a clean machine without a previous installation.'
 }
@@ -133,6 +209,7 @@ $restore = $false
 try {
     Invoke-Setup install
     $installed = $true
+    if (![Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($setup[0].FullName)).Contains('NullsoftInst')) { throw 'Expected an NSIS installer' }
     $svc = Get-CimInstance Win32_Service -Filter "Name='WinDSCP'"
     if ($svc.Name -cne 'WinDSCP' -or $svc.DisplayName -cne 'WinDSCP' -or $svc.StartMode -ne 'Auto' -or $svc.StartName -ne 'LocalSystem' -or $svc.State -ne 'Running') { throw 'Service did not auto-start as LocalSystem' }
     if (!(Test-SystemPath)) { throw 'System PATH missing installation folder' }
@@ -217,6 +294,7 @@ try {
     if ($process.HasExited) {throw 'Target exited unexpectedly'}
     Write-Output 'PASS: filename, full path, hot edit, fallback, service restart, removal with target still running'
     Test-FamilyRules
+    Test-RawRules
 } finally {
     if ($process) {
         $process.StandardInput.Close()
@@ -239,3 +317,4 @@ try {
     }
     if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe }
 }
+if (!$KeepInstalled -and $env:GITHUB_ACTIONS -eq 'true') { Test-LegacyUpgrade }

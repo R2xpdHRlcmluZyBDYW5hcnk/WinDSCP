@@ -1,6 +1,6 @@
 [package]
 name = "windscp"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 description = "Mark outbound traffic by Windows process identity with WinDivert"
 license = "MIT"

@@ -145,3 +145,24 @@ pub fn inheritance(direct: bool, recursive: bool, ancestor: bool, blocked: bool)
 pub fn parent_valid(parent: u32, child: u32, start: u64, birth: u64, exit: u64) -> bool {
     parent > 4 && parent != child && start > 0 && start < birth && (exit == 0 || birth <= exit)
 }
+
+// After an exact address/protocol/type/code match, an unidentified active
+// endpoint vetoes a flow. Packet and event times are WinDivert QPC ticks.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out == 0 <==> at < start || (end != 0 && end < at),
+        out > 4 && out != 0xffffffffu32 ==> out == pid && identified
+            && start <= at && (end == 0 || at <= end),
+        start <= at && (end == 0 || at <= end) && (pid <= 4 || !identified)
+            ==> out == 0xffffffffu32,
+        start <= at && (end == 0 || at <= end) && pid > 4 && identified ==> out == pid,
+))]
+pub fn flow_owner(pid: u32, identified: bool, start: u64, end: u64, at: u64) -> u32 {
+    if at < start || (end != 0 && end < at) {
+        0
+    } else if pid <= 4 || !identified {
+        u32::MAX
+    } else {
+        pid
+    }
+}
