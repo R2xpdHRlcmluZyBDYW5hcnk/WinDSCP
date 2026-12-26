@@ -10,8 +10,8 @@ $setup = @(Get-Item -LiteralPath (Join-Path $root "dist\windscp-$version-$arch-S
 if ($setup.Count -ne 1) { throw "Expected one $arch installer in dist" }
 $program = Join-Path $env:ProgramFiles 'WinDSCP'
 $cli = Join-Path $program 'windscp.exe'
-$data = Join-Path $env:ProgramData 'WinDSCP'
-$config = Join-Path $data 'config.toml'
+$dataDir = Join-Path $env:ProgramData 'WinDSCP'
+$config = Join-Path $dataDir 'config.toml'
 $folder = Join-Path ([IO.Path]::GetTempPath()) ('WinDSCPSmoke-' + [guid]::NewGuid().ToString('N'))
 $probeName = 'WinDSCPTest-' + [guid]::NewGuid().ToString('N') + '.exe'
 $probe = Join-Path $folder $probeName
@@ -31,7 +31,7 @@ function Invoke-Client {
 }
 function Wait-Snapshot([string]$Expected) {
     for ($i=0; $i -lt 50; $i++) {
-        $statusFile = Join-Path $data 'status.txt'
+        $statusFile = Join-Path $script:dataDir 'status.txt'
         if (Test-Path -LiteralPath $statusFile) {
             $snapshot = [IO.File]::ReadAllText($statusFile)
             if ($snapshot -match $Expected) { return }
@@ -143,24 +143,25 @@ function Test-RawRules {
             foreach ($protocol in $echo,253) {
                 $socket = [Net.Sockets.Socket]::new($family, [Net.Sockets.SocketType]::Raw, [Enum]::ToObject([Net.Sockets.ProtocolType], [int]$protocol))
                 try {
+                    Write-Output "Sending protocol $protocol over $family"
                     $socket.Ttl = 1
                     $socket.Connect([Net.IPEndPoint]::new([Net.IPAddress]::Parse($dst),0))
-                    $data = [byte[]](8,0,0,0,30,22,0,1)
+                    $packetBytes = [byte[]](8,0,0,0,30,22,0,1)
                     if ($protocol -eq $echo) {
                         $pseudo = @()
                         if ($six) {
-                            $data[0] = 128
+                            $packetBytes[0] = 128
                             $pseudo = $socket.LocalEndPoint.Address.GetAddressBytes() + $socket.RemoteEndPoint.Address.GetAddressBytes() + @(0,0,0,8,0,0,0,58)
                         }
-                        $bytes = $pseudo + $data
+                        $bytes = $pseudo + $packetBytes
                         $sum = 0
                         for ($i=0; $i -lt $bytes.Length; $i+=2) { $sum += 256 * $bytes[$i] + $bytes[$i+1] }
                         while ($sum -gt 65535) { $sum = ($sum -band 65535) + ($sum -shr 16) }
-                        $data[2] = (65535 - $sum) -shr 8
-                        $data[3] = (65535 - $sum) -band 255
+                        $packetBytes[2] = (65535 - $sum) -shr 8
+                        $packetBytes[3] = (65535 - $sum) -band 255
                     }
                     for ($i=0; $i -lt 3; $i++) {
-                        if ($socket.Send($data) -ne $data.Length) { throw 'Raw send failed' }
+                        if ($socket.Send($packetBytes) -ne $packetBytes.Length) { throw 'Raw send failed' }
                         Start-Sleep -Milliseconds 100
                     }
                 } finally { $socket.Dispose() }
@@ -195,7 +196,7 @@ function Test-LegacyUpgrade {
     if ((Test-Path $cli) -or (Test-SystemPath) -or (Get-Service WinDSCP -ErrorAction SilentlyContinue) -or (Get-FileHash $config).Hash -ne $saved) { throw 'Upgraded uninstall failed' }
     Write-Output 'PASS - upgraded from v0.1.5, one uninstall entry, preserved configuration and clean uninstall'
 }
-if ((Get-Service -Name WinDSCP -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $program) -or (Test-Path -LiteralPath $data) -or (Test-SystemPath)) {
+if ((Get-Service -Name WinDSCP -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $program) -or (Test-Path -LiteralPath $dataDir) -or (Test-SystemPath)) {
     throw 'This smoke test requires a clean machine without a previous installation.'
 }
 $null = New-Item -ItemType Directory -Path $folder
@@ -236,7 +237,7 @@ try {
         if (@($defaultList -cmatch "^2\tService\t$name\t").Count -ne 1) { throw "Missing DSCP 2 for $name" }
     }
     if ((Invoke-Client path) -ne $config) { throw 'Unexpected configuration path' }
-    if (!(Get-Acl -LiteralPath $data).AreAccessRulesProtected) { throw 'ProgramData directory ACL is not protected' }
+    if (!(Get-Acl -LiteralPath $dataDir).AreAccessRulesProtected) { throw 'ProgramData directory ACL is not protected' }
     Write-Output 'PASS: machine PATH, automatic LocalSystem service, four update rules, protected directory'
     # Prove import-sample reads the installed file, even when the working directory contains a different copy.
     $restore = $true
