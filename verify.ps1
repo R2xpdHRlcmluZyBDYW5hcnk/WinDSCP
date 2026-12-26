@@ -28,9 +28,10 @@ try {
     Test-RejectedMutation 'inheritance' 'if direct && (!ancestor || recursive) {' 'if direct {'
     Test-RejectedMutation 'parent lifetime' 'start < birth && (exit == 0 || birth <= exit)' 'start < birth && (exit == 0 || birth >= exit)'
     Test-RejectedMutation 'raw flow ownership' 'if pid <= 4 || !identified {' 'if pid <= 4 {'
+    Test-RejectedMutation 'reinjection' '    pid == 4 && same_key' '    pid == 4 && !same_key'
     $result = & $verus --crate-type lib --edition 2024 .\src\mark.rs | Out-String
     Write-Output $result
-    if ($LASTEXITCODE -or $result -notmatch '([0-9]+) verified, 0 errors' -or [int]$Matches[1] -lt 11) {
+    if ($LASTEXITCODE -or $result -notmatch '([0-9]+) verified, 0 errors' -or [int]$Matches[1] -lt 12) {
         throw 'Verus did not verify all expected obligations'
     }
 } finally {

@@ -1,7 +1,7 @@
 //! WinDivert SOCKET metadata for protocols without an IP Helper owner table.
 use crate::{mark, packet::RawKey};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv6Addr},
     time::{Duration, Instant},
 };
@@ -75,14 +75,35 @@ struct Lease {
 #[derive(Default)]
 pub struct Flows {
     table: HashMap<RawKey, Vec<Lease>>,
+    sends: VecDeque<(u64, u64, Vec<RawKey>)>,
     count: usize,
     sweep: Option<Instant>,
     pub disabled: bool,
 }
 
 impl Flows {
+    // The caller serializes this with CONNECT delivery. Keep only the last
+    // few raw batches, so a late event can only cause a conservative skip.
+    pub fn sent(&mut self, keys: &[RawKey], start: u64, end: u64) {
+        if keys.is_empty() {
+            return;
+        }
+        if self.sends.len() == 16 {
+            self.sends.pop_front();
+        }
+        self.sends.push_back((start, end, keys.to_vec()));
+    }
+
+    fn feedback(&self, e: Event) -> bool {
+        e.established
+            && e.pid == 4
+            && self.sends.iter().rev().any(|(start, end, keys)| {
+                mark::feedback(e.pid, keys.contains(&e.key), e.tick, *start, *end)
+            })
+    }
+
     pub fn record(&mut self, e: Event, birth: Option<u64>) {
-        if self.disabled {
+        if self.disabled || self.feedback(e) {
             return;
         }
         let now = Instant::now();
@@ -280,6 +301,31 @@ mod tests {
         assert_eq!(index.lookup(e.key, 21), (0, 0));
     }
 
+    #[test]
+    fn only_system_feedback_during_the_matching_send_is_ignored() {
+        let mut index = Flows::default();
+        let e = event();
+        index.record(e, Some(123));
+        let system = Event {
+            pid: 4,
+            endpoint: 4,
+            tick: 50,
+            ..e
+        };
+        index.sent(&[e.key], 45, 53);
+        assert!(index.feedback(system));
+        assert!(!index.feedback(Event { tick: 54, ..system }));
+        assert!(!index.feedback(Event { tick: 44, ..system }));
+        assert!(!index.feedback(Event { pid: 81, ..system }));
+        assert!(!index.feedback(Event {
+            key: RawKey { kind: 0, ..e.key },
+            ..system
+        }));
+        index.record(system, None);
+        assert_eq!(index.lookup(e.key, 51), (80, 123));
+        index.record(Event { tick: 55, ..system }, None);
+        assert_eq!(index.lookup(e.key, 56).0, u32::MAX);
+    }
     #[test]
     fn duplicate_flows_and_capacity_pressure() {
         let mut index = Flows::default();

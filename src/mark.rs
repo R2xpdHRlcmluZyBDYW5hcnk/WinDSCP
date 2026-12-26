@@ -166,3 +166,14 @@ pub fn flow_owner(pid: u32, identified: bool, start: u64, end: u64, at: u64) -> 
         pid
     }
 }
+
+// WinDivert can announce another CONNECT as System while reinjecting a raw
+// datagram. Limit suppression to a successful send of the exact same key.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out <==> pid == 4 && same_key && start > 0 && start <= event && event <= end,
+        pid != 4 || !same_key || event < start || event > end ==> !out,
+))]
+pub fn feedback(pid: u32, same_key: bool, event: u64, start: u64, end: u64) -> bool {
+    pid == 4 && same_key && start > 0 && start <= event && event <= end
+}

@@ -398,6 +398,14 @@ impl Drop for StopReceive {
     }
 }
 
+fn counter_tick() -> u64 {
+    let mut ticks = 0;
+    unsafe {
+        windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut ticks);
+    }
+    ticks as u64
+}
+
 fn run(
     driver: Arc<Driver>,
     shared: Shared,
@@ -407,6 +415,7 @@ fn run(
     let mut data = vec![0u8; 1024 * 1024];
     let mut addresses = [Addr([0; 80]); 128];
     let mut owners = Owners::default();
+    let mut keys = Vec::new();
     let mut routes = Arc::new(Routes::default());
     let mut extra = HashMap::new();
     let mut last_send_error = None;
@@ -445,6 +454,7 @@ fn run(
             extra.clear();
         }
         owners.begin_batch();
+        keys.clear();
         let mut rest = &mut data[..bytes as usize];
         // Socket notifications and packets arrive on separate queues. Give the
         // observer a bounded head start on the dedicated raw packet worker.
@@ -462,6 +472,7 @@ fn run(
             }
             let (pid, birth, counter) = if let Some(index) = &tracking {
                 let Some(key) = packet::raw(b) else { continue };
+                keys.push(key);
                 let (pid, born) = index
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
@@ -519,6 +530,11 @@ fn run(
         }
         // Reinject every received packet exactly once, including unmatched packets.
         let mut sent = 0;
+        let mut tracker = tracking
+            .as_ref()
+            .filter(|_| !keys.is_empty())
+            .map(|t| t.write().unwrap_or_else(|e| e.into_inner()));
+        let start = tracker.as_ref().map(|_| counter_tick()).unwrap_or_default();
         let ok = unsafe {
             (driver.send)(
                 driver.handle,
@@ -531,6 +547,13 @@ fn run(
                 null_mut(),
             )
         };
+        if let Some(index) = tracker.as_mut()
+            && ok != 0
+            && sent == bytes
+        {
+            index.sent(&keys, start, counter_tick());
+        }
+        drop(tracker);
         if ok == 0 || sent != bytes {
             stats.send_errors.fetch_add(1, Relaxed);
             let now = Instant::now();
