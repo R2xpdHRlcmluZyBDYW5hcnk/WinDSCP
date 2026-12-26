@@ -52,7 +52,7 @@ windscp set exe example.exe 4 --include-children=false
 
 只标记本机发出的数据包，包括应用发给对方的回复。入站包保留原标记。WinDSCP 跳过回环流量、IP 分片以及多个服务共用同一进程时的服务规则。
 
-TCP 和 UDP 通过 Windows 套接字表识别归属。对 ICMP、ICMPv6 和其他 IP 协议，WinDSCP 根据新观察到的 WinDivert 流事件识别进程。原始套接字可以提供进程信息，但 Windows 可能将 `ping.exe` 的请求归给系统（PID 4），隧道也可能隐藏原始应用。无法识别、归属冲突或仅能归到系统时保留原标记。`icmp`、`icmpv6` 和 `other_ip` 分别统计匹配包数。
+TCP 和 UDP 通过 Windows 套接字表识别归属。对 ICMP、ICMPv6 和其他 IP 协议，WinDSCP 根据 WinDivert 捕获的套接字事件识别进程。原始套接字可以提供进程信息，但 Windows 可能将 `ping.exe` 的请求归给系统（PID 4），隧道也可能隐藏原始应用。无法识别、归属冲突或仅能归到系统时保留原标记。`icmp`、`icmpv6` 和 `other_ip` 分别统计匹配包数。
 
 ## 许可证
 

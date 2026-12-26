@@ -1,4 +1,4 @@
-//! WinDivert FLOW metadata for protocols without an IP Helper owner table.
+//! WinDivert SOCKET metadata for protocols without an IP Helper owner table.
 use crate::{mark, packet::RawKey};
 use std::{
     collections::HashMap,
@@ -32,10 +32,12 @@ pub fn decode(addr: &[u8; 80]) -> Option<Event> {
         IpAddr::V6(Ipv6Addr::from(bytes)).to_canonical()
     };
     let protocol = addr[72];
-    if addr[8] != 2 || !matches!(addr[9], 1 | 2) || matches!(protocol, 6 | 17) {
+    // CONNECT and ACCEPT carry peer identity. CLOSE may only have an
+    // endpoint, with no peer and with byte-swapped ICMP fields.
+    if addr[8] != 3 || !matches!(addr[9], 4 | 6 | 7) || matches!(protocol, 6 | 17) {
         return None;
     }
-    let (kind, code) = if matches!(protocol, 1 | 58) {
+    let (kind, code) = if addr[9] != 7 && matches!(protocol, 1 | 58) {
         // An inbound echo request must not authorize an outbound request.
         if addr[10] & 2 == 0 || addr[69] != 0 || addr[71] != 0 {
             return None;
@@ -51,14 +53,14 @@ pub fn decode(addr: &[u8; 80]) -> Option<Event> {
         kind,
         code,
     };
-    if key.local.is_unspecified() || key.remote.is_unspecified() {
+    if addr[9] != 7 && (key.local.is_unspecified() || key.remote.is_unspecified()) {
         return None;
     }
     Some(Event {
         key,
         endpoint: u64::from_le_bytes(addr[16..24].try_into().unwrap()),
         pid: u32::from_le_bytes(addr[32..36].try_into().unwrap()),
-        established: addr[9] == 1,
+        established: addr[9] != 7,
         tick: timestamp(addr),
     })
 }
@@ -101,6 +103,18 @@ impl Flows {
             });
         }
         if e.established {
+            if let Some(rows) = self.table.get(&e.key)
+                && rows.iter().any(|r| {
+                    r.end == 0
+                        && r.event.endpoint == e.endpoint
+                        && r.event.pid == e.pid
+                        && r.birth == birth
+                        && r.event.tick <= e.tick
+                })
+            {
+                // Repeated sends may produce multiple CONNECT events for one socket.
+                return;
+            }
             // Never evict a live conflicting endpoint to make a match look unique.
             if self.count >= LIMIT {
                 self.disabled = true;
@@ -113,16 +127,19 @@ impl Flows {
                 updated: now,
             });
             self.count += 1;
-        } else if let Some(rows) = self.table.get_mut(&e.key)
-            && let Some(r) = rows.iter_mut().find(|r| {
-                r.event.endpoint == e.endpoint
+        } else {
+            // One endpoint can have many peers. Windows can also report
+            // multiple CLOSE events for the same raw socket.
+            for r in self.table.values_mut().flatten() {
+                if r.event.endpoint == e.endpoint
                     && r.event.pid == e.pid
                     && r.end == 0
                     && r.event.tick <= e.tick
-            })
-        {
-            r.end = e.tick;
-            r.updated = now;
+                {
+                    r.end = e.tick;
+                    r.updated = now;
+                }
+            }
         }
     }
 
@@ -157,8 +174,8 @@ mod tests {
     fn event() -> Event {
         let mut a = [0u8; 80];
         a[0] = 10;
-        a[8] = 2;
-        a[9] = 1;
+        a[8] = 3;
+        a[9] = 4;
         a[10] = 2;
         a[16] = 42;
         a[32] = 80;
@@ -243,22 +260,44 @@ mod tests {
     }
 
     #[test]
+    fn close_without_a_peer_only_retires_its_endpoint() {
+        let mut index = Flows::default();
+        let e = event();
+        index.record(e, Some(123));
+        index.record(Event { endpoint: 43, ..e }, Some(123));
+        let mut close = [0u8; 80];
+        close[0] = 20;
+        close[8] = 3;
+        close[9] = 7;
+        close[16] = 42;
+        close[32] = 80;
+        close[69] = 8;
+        close[72] = 1;
+        index.record(decode(&close).unwrap(), None);
+        assert_eq!(index.lookup(e.key, 21), (80, 123));
+        close[16] = 43;
+        index.record(decode(&close).unwrap(), None);
+        assert_eq!(index.lookup(e.key, 21), (0, 0));
+    }
+
+    #[test]
     fn duplicate_flows_and_capacity_pressure() {
         let mut index = Flows::default();
         let e = event();
         for _ in 0..LIMIT {
             index.record(e, Some(123));
         }
-        index.record(
-            Event {
-                established: false,
-                tick: 20,
-                ..e
-            },
-            None,
-        );
+        assert_eq!(index.count, 1);
         assert_eq!(index.lookup(e.key, 21), (80, 123));
-        index.record(Event { pid: 99, ..e }, Some(444));
+        for n in 0..LIMIT {
+            index.record(
+                Event {
+                    endpoint: 100 + n as u64,
+                    ..e
+                },
+                Some(123),
+            );
+        }
         assert!(index.disabled);
         assert_eq!(index.lookup(e.key, 21).0, u32::MAX);
     }

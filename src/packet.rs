@@ -79,7 +79,7 @@ pub fn parse(b: &[u8]) -> Option<Tuple> {
     })
 }
 
-// WinDivert exposes ICMP type/code in the port fields of FLOW events.
+// WinDivert exposes ICMP type/code in the port fields of socket events.
 // No port or Echo identifier is available for disambiguating raw sockets.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct RawKey {

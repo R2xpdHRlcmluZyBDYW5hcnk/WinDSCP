@@ -234,11 +234,15 @@ impl Raw {
     fn start(routes: Shared, stats: Arc<Stats>) -> Result<Self> {
         let tracking = Tracking::default();
         let index = tracking.clone();
-        // FLOW is observational only. Include inbound flows so an application
+        // SOCKET is observational only. Include accepts so an application
         // can answer a peer. Only the outbound NETWORK handle can edit packets.
         let flow = Task::start(
             "windscp-flows",
-            Driver::open(c"!tcp and !udp and !loopback", 2, 1 | 4)?,
+            Driver::open(
+                c"!tcp and !udp and (event == CONNECT or event == ACCEPT or event == CLOSE)",
+                3,
+                1 | 4,
+            )?,
             move |d| events(d, index),
         )?;
         let index = tracking.clone();
@@ -442,7 +446,7 @@ fn run(
         }
         owners.begin_batch();
         let mut rest = &mut data[..bytes as usize];
-        // FLOW notifications and packets arrive on separate queues. Give the
+        // Socket notifications and packets arrive on separate queues. Give the
         // observer a bounded head start on the dedicated raw packet worker.
         if tracking.is_some() {
             thread::sleep(Duration::from_millis(1));

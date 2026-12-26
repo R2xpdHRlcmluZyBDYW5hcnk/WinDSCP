@@ -52,7 +52,7 @@ A process uses its own matching rule first, even for DSCP 0. Otherwise it inheri
 
 Only outbound packets, including replies sent by the application, are eligible. Incoming packets keep their original markings. WinDSCP skips loopback traffic, fragments, and service rules on shared hosts.
 
-TCP and UDP use Windows socket tables. For ICMP, ICMPv6, and other IP protocols, WinDSCP uses newly observed WinDivert flows. A raw socket can identify its owner. Windows can attribute requests from `ping.exe` to System (PID 4), and a tunnel can hide the original application. Missing, conflicting, or system-only ownership leaves the packet unchanged. The `icmp`, `icmpv6`, and `other_ip` counters show matches.
+TCP and UDP use Windows socket tables. For ICMP, ICMPv6, and other IP protocols, WinDSCP uses socket events observed by WinDivert. A raw socket can identify its owner. Windows can attribute requests from `ping.exe` to System (PID 4), and a tunnel can hide the original application. Missing, conflicting, or system-only ownership leaves the packet unchanged. The `icmp`, `icmpv6`, and `other_ip` counters show matches.
 
 ## License
 
