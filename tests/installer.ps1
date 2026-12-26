@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
 [CmdletBinding()]
-param([switch]$KeepInstalled)
+param([switch]$KeepInstalled, [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$PreviousSha256)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $version = (Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') | Select-String '^version = "(\d+\.\d+\.\d+)"$').Matches[0].Groups[1].Value
@@ -177,13 +177,13 @@ function Test-RawRules {
     }
 }
 
-function Test-LegacyUpgrade {
-    $old = Join-Path $folder 'legacy.exe'
-    $url = 'https://github.com/R2xpdHRlcmluZyBDYW5hcnk/WinDSCP/releases/download/v0.1.5/windscp-0.1.5-x64-Setup.exe'
-    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $old
-    if ((Get-FileHash $old).Hash -ne 'bf8642533ff951cd616700503532934712d9bfcb77d321d4ce47f92b914788a9') { throw 'Unexpected legacy installer' }
+function Test-Upgrade([string]$old, [string]$expectedHash, [string]$fromVersion) {
+    if ((Get-FileHash -LiteralPath $old).Hash -ne $expectedHash) { throw 'Unexpected previous installer' }
     $proc = Start-Process -FilePath $old -ArgumentList '/install /quiet /norestart' -WindowStyle Hidden -PassThru -Wait
-    if ($proc.ExitCode -or (Invoke-Client --version) -ne 'windscp 0.1.5') { throw 'Legacy installation failed' }
+    if ($proc.ExitCode -or (Invoke-Client --version) -ne "windscp $fromVersion") { throw 'Previous installation failed' }
+    $previousProduct = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+        Where-Object { $_.DisplayName -eq 'WinDSCP' -and $_.WindowsInstaller -eq 1 }).PSChildName
+    if (!$previousProduct) { throw 'Previous MSI product missing' }
     Invoke-Client set exe WinDSCPUpgradeTest.exe 12 --include-children
     $saved = (Get-FileHash $config).Hash
     Invoke-Setup install
@@ -192,9 +192,10 @@ function Test-LegacyUpgrade {
     $entries = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
         Where-Object { $_.DisplayName -eq 'WinDSCP' -and $_.SystemComponent -ne 1 })
     if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne $version) { throw 'Stale or missing uninstall entry' }
+    if (Test-Path -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$previousProduct") { throw 'Previous MSI product was not replaced' }
     Invoke-Setup uninstall
     if ((Test-Path $cli) -or (Test-SystemPath) -or (Get-Service WinDSCP -ErrorAction SilentlyContinue) -or (Get-FileHash $config).Hash -ne $saved) { throw 'Upgraded uninstall failed' }
-    Write-Output 'PASS - upgraded from v0.1.5, one uninstall entry, preserved configuration and clean uninstall'
+    Write-Output "PASS - upgraded from v$fromVersion to v$version, one uninstall entry, preserved configuration and clean uninstall"
 }
 if ((Get-Service -Name WinDSCP -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $program) -or (Test-Path -LiteralPath $dataDir) -or (Test-SystemPath)) {
     throw 'This smoke test requires a clean machine without a previous installation.'
@@ -318,4 +319,13 @@ try {
     }
     if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe }
 }
-if (!$KeepInstalled -and $env:GITHUB_ACTIONS -eq 'true') { Test-LegacyUpgrade }
+if (!$KeepInstalled -and $env:GITHUB_ACTIONS -eq 'true') {
+    $legacy = Join-Path $folder 'legacy.exe'
+    $url = 'https://github.com/R2xpdHRlcmluZyBDYW5hcnk/WinDSCP/releases/download/v0.1.5/windscp-0.1.5-x64-Setup.exe'
+    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $legacy
+    Test-Upgrade $legacy 'bf8642533ff951cd616700503532934712d9bfcb77d321d4ce47f92b914788a9' '0.1.5'
+    if ($PreviousSha256) {
+        $previous = Join-Path $root "target\previous\$($setup[0].Name)"
+        Test-Upgrade $previous $PreviousSha256 $version
+    }
+}

@@ -1,7 +1,8 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="windscp" Manufacturer="windscp" Language="1033" Version="$(var.Version)"
            UpgradeCode="C5FAE789-B149-431D-8E54-2F3523183B1B" Scope="perMachine" InstallerVersion="500">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of windscp is installed." />
+    <!-- A rebuilt setup can carry a different MSI product code for the same release. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of windscp is installed." />
     <MediaTemplate EmbedCab="yes" />
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="WinDSCP">

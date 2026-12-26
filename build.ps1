@@ -66,7 +66,7 @@ try {
     )
     $nsis = Join-Path $PSScriptRoot "target\tools\nsis-$nsisVersion"
     Invoke-BuildStep '7z.exe' @('x', $archive, "-o$nsis", '-y', '-bso0')
-    Invoke-BuildStep (Join-Path $nsis 'makensis.exe') @('/V2','/WX',"/DVERSION=$version",'/DARCH=x64', 'installer\setup.nsi')
+    Invoke-BuildStep (Join-Path $nsis 'makensis.exe') @('/V2','/WX','/INPUTCHARSET','UTF8',"/DVERSION=$version",'/DARCH=x64', 'installer\setup.nsi')
     $bytes = [IO.File]::ReadAllBytes((Resolve-Path $outFile).Path)
     if (![Text.Encoding]::ASCII.GetString($bytes).Contains('NullsoftInst')) { throw 'Missing NSIS header' }
     $digest = (Get-FileHash -LiteralPath $outFile -Algorithm SHA256).Hash.ToLowerInvariant()

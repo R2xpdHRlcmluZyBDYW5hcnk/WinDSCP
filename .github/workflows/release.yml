@@ -9,6 +9,12 @@ on:
         required: true
         type: boolean
         default: true
+      previous_run:
+        description: Optional Actions run ID for testing a same-version installer replacement
+        type: string
+      previous_sha256:
+        description: SHA-256 of the previous setup EXE (required with previous_run)
+        type: string
 
 permissions:
   contents: read
@@ -51,7 +57,13 @@ jobs:
   build:
     needs: prepare
     if: needs.prepare.outputs.build == 'true'
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/build.yml
+    with:
+      previous_run: ${{ inputs.previous_run || '' }}
+      previous_sha256: ${{ inputs.previous_sha256 || '' }}
 
   release:
     needs: build
